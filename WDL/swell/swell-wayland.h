@@ -46,6 +46,9 @@ static inline int swell_wayland_output_scale(int physical, int logical, int inte
   return integer_scale * SWELL_WAYLAND_SCALE_ONE;
 }
 
+struct wl_display;
+struct wl_interface;
+struct wl_proxy;
 struct wl_surface;
 struct _cairo;
 typedef struct _cairo cairo_t;
@@ -89,3 +92,12 @@ const char *swell_wayland_view_output(SWELL_WaylandView *view, RECT *rect);
 wl_surface *swell_wayland_view_surface(SWELL_WaylandView *view);
 bool swell_wayland_first_uri_path(const char *data, size_t size, char *out, size_t capacity);
 void swell_wayland_read_clipboard_text(void (*receive)(void *, const char *, size_t), void *data);
+
+bool swell_load_wlserver();
+wl_display *swell_wayland_client_open(wl_display *session);
+bool swell_wayland_client_close(wl_display *client);
+wl_proxy *swell_wayland_client_share(wl_display *client, wl_proxy *object, const wl_interface *type, HWND hwnd);
+void swell_wayland_client_forget(wl_proxy *object);
+HWND swell_wayland_client_window(wl_surface *surface);
+void swell_wayland_client_pointer_enter(wl_surface *surface, uint32_t seat, uint32_t serial);
+void swell_wayland_default_cursor(HWND hwnd);
