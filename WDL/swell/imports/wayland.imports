@@ -19,7 +19,7 @@ xkb_compose_table_new_from_locale
 xkb_context_new
 xkb_keymap_key_repeats
 xkb_keymap_mod_get_index
-xkb_keymap_new_from_string
+xkb_keymap_new_from_buffer
 xkb_keymap_unref
 xkb_keysym_to_utf32
 xkb_state_get_keymap
@@ -68,10 +68,8 @@ libdecor_state_new
 epoxy_eglBindAPI
 epoxy_eglChooseConfig
 epoxy_eglCreateContext
-epoxy_eglCreateImageKHR
 epoxy_eglCreateWindowSurface
 epoxy_eglDestroyContext
-epoxy_eglDestroyImageKHR
 epoxy_eglDestroySurface
 epoxy_eglGetCurrentContext
 epoxy_eglGetCurrentDisplay
@@ -87,14 +85,10 @@ epoxy_glBindFramebuffer
 epoxy_glBindTexture
 epoxy_glBlitFramebuffer
 epoxy_glCheckFramebufferStatus
-epoxy_glClear
-epoxy_glClearColor
-epoxy_glColorMask
 epoxy_glDeleteFramebuffers
 epoxy_glDeleteTextures
 epoxy_glDisable
 epoxy_glDrawBuffer
-epoxy_glEGLImageTargetTexture2DOES
 epoxy_glFramebufferTexture2D
 epoxy_glGenFramebuffers
 epoxy_glGenTextures
@@ -103,17 +97,12 @@ epoxy_glPixelStorei
 epoxy_glReadBuffer
 epoxy_glTexImage2D
 epoxy_glTexSubImage2D
-epoxy_glViewport
 epoxy_glXGetCurrentContext
 epoxy_glXGetCurrentDisplay
 epoxy_glXGetCurrentDrawable
 epoxy_glXGetCurrentReadDrawable
 epoxy_glXMakeContextCurrent
 epoxy_glXMakeCurrent
-epoxy_gl_version
-epoxy_has_egl_extension
-epoxy_has_gl_extension
-epoxy_is_desktop_gl
 
 "libEGL.so.1"
 
@@ -125,7 +114,6 @@ cairo_destroy
 cairo_device_destroy
 cairo_device_finish
 cairo_device_reference
-cairo_fill
 cairo_format_stride_for_width
 cairo_get_source
 cairo_image_surface_create
@@ -137,16 +125,22 @@ cairo_image_surface_get_width
 cairo_paint
 cairo_pattern_set_filter
 cairo_rectangle
+cairo_region_copy
+cairo_region_create
+cairo_region_destroy
+cairo_region_get_rectangle
+cairo_region_num_rectangles
+cairo_region_subtract_rectangle
+cairo_region_union_rectangle
 cairo_restore
 cairo_save
 cairo_set_operator
-cairo_set_source_rgb
-cairo_set_source_rgba
 cairo_set_source_surface
 cairo_surface_destroy
 cairo_surface_flush
 cairo_surface_get_device
 cairo_surface_mark_dirty
+cairo_surface_mark_dirty_rectangle
 cairo_surface_reference
 cairo_surface_status
 
@@ -185,7 +179,6 @@ g_str_has_suffix
 g_strfreev
 g_thread_join
 g_thread_try_new
-g_thread_unref
 g_timeout_add
 g_timeout_add_full
 g_timeout_add_seconds

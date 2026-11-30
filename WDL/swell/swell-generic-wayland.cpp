@@ -81,6 +81,7 @@
 #include <wayland-imports.h>
 #undef SWELL_DEFINE_IMPORTS
 #endif
+
 extern LRESULT SWELL_SendMouseMessage(HWND, UINT, WPARAM, LPARAM, int, int);
 extern void SWELL_internalLICEpaint(HWND, LICE_IBitmap *, int, int, bool);
 extern HWND GetFocusIncludeMenus();
@@ -141,6 +142,7 @@ static int touch_id = -1;
 static SWELL_WaylandWindow *touch_window, *click_window;
 static SWELL_WaylandWindow *pointer_window, *keyboard_window, *button_window;
 static wl_surface *foreign_pointer_surface;
+static bool foreign_keyboard_focus;
 static uint32_t input_serial, popup_serial, button_serial;
 static unsigned modifiers;
 static double pointer_x, pointer_y;
@@ -153,6 +155,8 @@ struct PointerWarp
 static WDL_TypedBuf<PointerWarp> pointer_warps;
 static double touch_x, touch_y;
 static uint32_t pointer_serial;
+static wl_surface *menu_input_parent;
+static bool menu_pointer_grab, host_input_blocked;
 static POINT cursor_position;
 static SWELL_WaylandWindow *cursor_window;
 static DWORD message_position;
@@ -162,7 +166,6 @@ static int repeat_rate = 25, repeat_delay = 600;
 static uint32_t repeat_key;
 static guint repeat_source;
 static xkb_context *key_context;
-static xkb_keymap *keymap;
 static xkb_state *key_state;
 static xkb_compose_table *compose_table;
 static xkb_compose_state *compose_state;
@@ -182,31 +185,11 @@ static bool rect_empty(const RECT &r)
   return r.left >= r.right || r.top >= r.bottom;
 }
 
-static int ceil_scale(int v, int s)
-{
-  const int64_t n = (int64_t)v * SWELL_WAYLAND_SCALE_ONE;
-  return (int)(n / s + (n % s > 0));
-}
-
-static int floor_scale(int v, int s)
-{
-  const int64_t n = (int64_t)v * SWELL_WAYLAND_SCALE_ONE;
-  return (int)(n / s - (n % s < 0));
-}
-
-static int min_logical_size(int pixels, int scale)
-{
-  if (pixels <= 0) return 0;
-  const int64_t minimum = (int64_t)pixels * SWELL_WAYLAND_SCALE_ONE - SWELL_WAYLAND_SCALE_ONE / 2;
-  return (int)((minimum + scale - 1) / scale);
-}
-
 static bool has_fractional_scale()
 {
   return fractional_manager && viewporter;
 }
 
-static const int max_window_size_pixels = 32768;
 static const unsigned maximized_or_fullscreen =
     LIBDECOR_WINDOW_STATE_MAXIMIZED | LIBDECOR_WINDOW_STATE_FULLSCREEN;
 static const unsigned constrained_states = maximized_or_fullscreen | LIBDECOR_WINDOW_STATE_TILED_LEFT |
@@ -330,15 +313,15 @@ struct SWELL_WaylandBuffer
 {
   wl_buffer *object = NULL;
   void *data = MAP_FAILED;
-  size_t length = 0;
-  int width = 0, height = 0, stride = 0;
+  int width = 0, height = 0;
   SWELL_WaylandWindow *owner = NULL;
   bool busy = false, retired = false;
   SWELL_WaylandDamage stale;
+  size_t length() const { return (size_t)width * height * sizeof(uint32_t); }
   ~SWELL_WaylandBuffer()
   {
     if (object) wl_buffer_destroy(object);
-    if (data != MAP_FAILED) munmap(data, length);
+    if (data != MAP_FAILED) munmap(data, length());
   }
 };
 
@@ -381,7 +364,7 @@ struct SWELL_WaylandWindow
   SWELL_WaylandSurfaceRole role = SWELL_WAYLAND_TOPLEVEL;
   bool mapped = false, configured = false, dead = false, destroying = false, painting = false, pending = true,
        is_view = false;
-  bool gl_failed = false, upload_view_bitmap = false, gl_external = false, focused = false;
+  bool gl_failed = false, gl_external = false, focused = false;
   bool alpha = false;
   RECT invalid = {};
   SWELL_WaylandDamage changed;
@@ -436,7 +419,7 @@ struct SWELL_WaylandCursor
   {
     if (!buffer) return false;
     const uint32_t *pixels = (const uint32_t *)buffer->data;
-    for (size_t i = 0; i < buffer->length / sizeof(*pixels); ++i)
+    for (size_t i = 0; i < buffer->length() / sizeof(*pixels); ++i)
       if (pixels[i] >> 24) return false;
     return true;
   }
@@ -446,6 +429,7 @@ struct SWELL_WaylandCursor
 struct SWELL_WaylandView : SWELL_WaylandWindow
 {
   RECT size_limits = {}, gl_rect = {}, gl_clip = {};
+  POINT blank_size = {};
   int gl_scale = 0;
   bool gl_viewport_dirty = true;
   SWELL_WaylandCursor cursor;
@@ -467,6 +451,7 @@ static int output_scale(const SWELL_WaylandOutput *output)
 }
 
 static int layout_scale = SWELL_WAYLAND_SCALE_ONE;
+static int xwayland_buffer_scale = 1;
 
 static int initial_scale()
 {
@@ -485,7 +470,6 @@ static void schedule(SWELL_WaylandWindow *);
 static void destroy_native(SWELL_WaylandWindow *);
 static void configure_window(SWELL_WaylandWindow *, int, int, bool = false);
 static void update_cursor();
-static void cancel_read();
 static void forget_gl_window(SWELL_WaylandWindow *);
 static void destroy_gl_view(HWND);
 static void restore_gl_views(HWND);
@@ -533,6 +517,19 @@ static SWELL_WaylandWindow *window_from_surface(wl_surface *surface)
   return NULL;
 }
 
+static void focus_client_surface(wl_surface *surface)
+{
+  if (!surface) return;
+  HWND hwnd = NULL;
+  if (wl_surface *parent = swell_xwl_editor_parent(surface))
+  {
+    if (!keyboard_window) return;
+    if (SWELL_WaylandWindow *w = window_from_surface(parent)) hwnd = w->hwnd;
+  }
+  else hwnd = swell_wayland_client_window(surface);
+  if (hwnd && hwnd != GetFocus()) SetFocus(hwnd);
+}
+
 static SWELL_WaylandWindow *window_from_hwnd(HWND hwnd)
 {
   while (hwnd && !hwnd->m_oswindow) hwnd = hwnd->m_parent;
@@ -576,34 +573,33 @@ static void buffer_release_cb(void *data, wl_buffer *)
     schedule(released->owner);
 }
 
-static SWELL_WaylandBuffer *allocate_buffer(int width, int height, bool alpha)
+static wl_buffer *create_shm_buffer(wl_shm *shm_global, int width, int height, bool alpha, void **pixels = NULL)
 {
   if (width <= 0 || height <= 0 || width > INT_MAX / 4 / height) return NULL;
+  const int stride = width * 4, length = stride * height;
   int fd = memfd_create("swell", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   if (fd < 0) return NULL;
+  wl_shm_pool *pool = NULL;
+  if (ftruncate(fd, length) == 0)
+  {
+    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
+    if (pixels) *pixels = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (!pixels || *pixels != MAP_FAILED) pool = wl_shm_create_pool(shm_global, fd, length);
+  }
+  close(fd);
+  if (!pool) return NULL;
+  wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride,
+      alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
+  wl_shm_pool_destroy(pool);
+  return buffer;
+}
+
+static SWELL_WaylandBuffer *allocate_buffer(int width, int height, bool alpha)
+{
   SWELL_WaylandBuffer *buffer = new SWELL_WaylandBuffer;
   buffer->width = width;
   buffer->height = height;
-  buffer->stride = width * 4;
-  buffer->length = (size_t)buffer->stride * buffer->height;
-  if (ftruncate(fd, buffer->length) < 0)
-  {
-    close(fd);
-    delete buffer;
-    return NULL;
-  }
-  fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
-  buffer->data = mmap(NULL, buffer->length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  wl_shm_pool *pool = buffer->data == MAP_FAILED ? NULL : wl_shm_create_pool(shm, fd, buffer->length);
-  close(fd);
-  if (!pool)
-  {
-    delete buffer;
-    return NULL;
-  }
-  buffer->object = wl_shm_pool_create_buffer(pool, 0, buffer->width, buffer->height, buffer->stride,
-      alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
-  wl_shm_pool_destroy(pool);
+  buffer->object = create_shm_buffer(shm, width, height, alpha, &buffer->data);
   if (!buffer->object)
   {
     delete buffer;
@@ -612,6 +608,22 @@ static SWELL_WaylandBuffer *allocate_buffer(int width, int height, bool alpha)
   static const wl_buffer_listener listener = {buffer_release_cb};
   wl_buffer_add_listener(buffer->object, &listener, buffer);
   return buffer;
+}
+
+bool swell_wayland_commit_blank(wl_shm *shm_global, wl_surface *surface, int width, int height, POINT &buffer_size)
+{
+  wl_buffer *buffer = NULL;
+  if (width != buffer_size.x || height != buffer_size.y)
+  {
+    buffer = create_shm_buffer(shm_global, width, height, true);
+    if (!buffer) return false;
+    wl_surface_attach(surface, buffer, 0, 0);
+    wl_surface_damage_buffer(surface, 0, 0, width, height);
+    buffer_size = {width, height};
+  }
+  wl_surface_commit(surface);
+  if (buffer) wl_buffer_destroy(buffer);
+  return true;
 }
 
 static SWELL_WaylandBuffer *available_buffer(SWELL_WaylandWindow *w)
@@ -630,7 +642,7 @@ static SWELL_WaylandBuffer *available_buffer(SWELL_WaylandWindow *w)
 
 static void clear_gl()
 {
-  cancel_read();
+  swell_wayland_cancel_read();
   Display *xdisplay = glXGetCurrentDisplay();
   if (xdisplay) glXMakeCurrent(xdisplay, None, NULL);
   EGLDisplay current = eglGetCurrentDisplay();
@@ -675,7 +687,7 @@ struct SWELL_WaylandGLBinding
 
 static bool init_egl()
 {
-  cancel_read();
+  swell_wayland_cancel_read();
   if (egl_attempted) return egl_context != EGL_NO_CONTEXT;
   egl_attempted = true;
   const char *mode = getenv("SWELL_WAYLAND_RENDERER");
@@ -696,7 +708,7 @@ static bool init_egl()
 
 static bool make_current(SWELL_WaylandWindow *w)
 {
-  cancel_read();
+  swell_wayland_cancel_read();
   if (w->dead || w->gl_failed || !init_egl()) return false;
   if (!w->egl_window) w->egl_window = wl_egl_window_create(w->surface, w->pixel_width(), w->pixel_height());
   if (!w->egl_window) return false;
@@ -721,7 +733,6 @@ static void reset_gl(SWELL_WaylandWindow *w)
   if (binding.context == w->gl_context && w->gl_context != EGL_NO_CONTEXT) binding.context = EGL_NO_CONTEXT;
   if (w->egl_surface != EGL_NO_SURFACE && make_current(w))
   {
-    if (w->callbacks.gl_reset) w->callbacks.gl_reset((SWELL_WaylandView *)w, w->data);
     glDeleteFramebuffers(1, &w->framebuffer);
     glDeleteTextures(1, &w->texture);
   }
@@ -775,7 +786,7 @@ static cairo_surface_t *paint_cpu(SWELL_WaylandWindow *w)
         cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
         cairo_paint(cr);
         cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-        w->callbacks.draw((SWELL_WaylandView *)w, w->data, cr);
+        w->callbacks.draw(w->data, cr);
         cairo_destroy(cr);
       }
       else
@@ -865,10 +876,28 @@ static void request_frame(SWELL_WaylandWindow *w)
   wl_callback_add_listener(w->callback, &listener, w);
 }
 
+static bool present_gl(SWELL_WaylandWindow *w, cairo_surface_t *surface)
+{
+  if (!make_current(w)) return false;
+  bool presented = false;
+  if (upload_gl(w, surface))
+  {
+    request_frame(w);
+    presented = eglSwapBuffers(egl_display, w->egl_surface);
+  }
+  clear_gl();
+  return presented;
+}
+
 static bool present_shm(SWELL_WaylandWindow *w, cairo_surface_t *surface)
 {
   if (w->egl_window)
   {
+    if (w->callback)
+    {
+      wl_callback_destroy(w->callback);
+      w->callback = NULL;
+    }
     reset_gl(w);
     w->gl_failed = true;
     add_change(w, bounds(w));
@@ -883,7 +912,7 @@ static bool present_shm(SWELL_WaylandWindow *w, cairo_surface_t *surface)
     for (int y = dirty.top; y < dirty.bottom; ++y)
     {
       const uint32_t *src = (const uint32_t *)(source + y * stride) + dirty.left;
-      uint32_t *dest = (uint32_t *)((unsigned char *)buffer->data + y * buffer->stride) + dirty.left;
+      uint32_t *dest = (uint32_t *)buffer->data + y * buffer->width + dirty.left;
       memcpy(dest, src, (dirty.right - dirty.left) * sizeof(*dest));
     }
   }
@@ -933,77 +962,32 @@ static void render(SWELL_WaylandWindow *w)
   if (w->dead || w->gl_external || !w->mapped || !w->configured || w->callback || w->painting ||
       !w->pending) return;
   SWELL_WaylandWindowGuard guard(w);
-  SWELL_WaylandGLBinding binding;
   w->painting = true;
-  if (w->frame && (w->frame_width != w->width || w->frame_height != w->height))
-    commit_frame(w, w->width, w->height);
   bool presented = false, retry = false;
-  cairo_surface_t *surface = NULL;
-  const bool had_egl_surface = w->egl_surface != EGL_NO_SURFACE;
-  if (w->callbacks.draw && !w->gl_failed && !w->upload_view_bitmap && make_current(w))
+  if (w->subsurface && !w->callbacks.draw)
   {
-    RECT invalid = w->invalid;
     w->invalid = {};
-    glViewport(0, 0, w->pixel_width(), w->pixel_height());
-    const bool drawn = w->callbacks.draw((SWELL_WaylandView *)w, w->data, NULL);
-    if (drawn && guard.valid())
-    {
-      request_frame(w);
-      presented = eglSwapBuffers(egl_display, w->egl_surface);
-    }
-    clear_gl();
-    if (guard.valid() && !presented)
-    {
-      w->invalid = rect_union(w->invalid, invalid);
-      if (!drawn && had_egl_surface)
-        w->upload_view_bitmap = true;
-      else
-      {
-        if (w->callback)
-        {
-          wl_callback_destroy(w->callback);
-          w->callback = NULL;
-        }
-        reset_gl(w);
-        w->gl_failed = true;
-      }
-    }
+    presented = swell_wayland_commit_blank(shm, w->surface, w->viewport ? 1 : w->pixel_width(),
+        w->viewport ? 1 : w->pixel_height(), ((SWELL_WaylandView *)w)->blank_size);
   }
-  if (guard.valid() && !presented)
+  else
   {
-    surface = paint_cpu(w);
-    if (surface && guard.valid() &&
-        (cairo_image_surface_get_width(surface) != w->pixel_width() ||
-            cairo_image_surface_get_height(surface) != w->pixel_height()))
+    SWELL_WaylandGLBinding binding;
+    if (w->frame && (w->frame_width != w->width || w->frame_height != w->height))
+      commit_frame(w, w->width, w->height);
+    cairo_surface_t *surface = paint_cpu(w);
+    if (surface && guard.valid())
     {
-      cairo_surface_destroy(surface);
-      surface = NULL;
-      retry = true;
-    }
-    if (surface && guard.valid() && w != drag_icon &&
-        (!w->callbacks.draw || w->upload_view_bitmap) && make_current(w))
-    {
-      if (upload_gl(w, surface))
+      retry = cairo_image_surface_get_width(surface) != w->pixel_width() ||
+              cairo_image_surface_get_height(surface) != w->pixel_height();
+      if (!retry)
       {
-        request_frame(w);
-        presented = eglSwapBuffers(egl_display, w->egl_surface);
-      }
-      clear_gl();
-      if (!presented)
-      {
-        if (w->callback)
-        {
-          wl_callback_destroy(w->callback);
-          w->callback = NULL;
-        }
-        reset_gl(w);
-        w->gl_failed = true;
-        add_change(w, bounds(w));
+        if (!w->is_view && w != drag_icon) presented = present_gl(w, surface);
+        if (!presented) presented = present_shm(w, surface);
       }
     }
-    if (surface && guard.valid() && !presented) presented = present_shm(w, surface);
+    if (surface) cairo_surface_destroy(surface);
   }
-  if (surface) cairo_surface_destroy(surface);
   if (guard.valid() && presented)
   {
     w->changed.reset();
@@ -1390,6 +1374,7 @@ static gboolean frame_close_idle_cb(gpointer data)
 
 static void frame_close_cb(libdecor_frame *, void *data)
 {
+  if (host_input_blocked) return;
   SWELL_WaylandWindow *w = (SWELL_WaylandWindow *)data;
   w->retain();
   g_idle_add_full(G_PRIORITY_DEFAULT, frame_close_idle_cb, w, NULL);
@@ -1480,10 +1465,41 @@ static xdg_surface *role_surface(SWELL_WaylandWindow *w)
   return w ? (w->frame ? libdecor_frame_get_xdg_surface(w->frame) : w->xdg) : NULL;
 }
 
+wl_display *swell_wayland_popup_parent(SWELL_WaylandView *view, PopupParent &parent)
+{
+  if (!view || view->dead || !view->mapped || disconnected) return NULL;
+  SWELL_WaylandWindow *w = view;
+  int x = 0, y = 0;
+  while (w && !role_surface(w))
+  {
+    x += w->x;
+    y += w->y;
+    w = w->parent;
+  }
+  if (!w || w->destroying || !w->configured) return NULL;
+  parent.app_id = application_id.Get();
+  parent.role = role_surface(w);
+  parent.toplevel = w->frame ? libdecor_frame_get_xdg_toplevel(w->frame) : NULL;
+  parent.surface = w->surface;
+  parent.editor = view->surface;
+  parent.scale = view->scale;
+  parent.x = floor_scale(x, parent.scale);
+  parent.y = floor_scale(y, parent.scale);
+  if (w->frame) libdecor_frame_translate_coordinate(w->frame, parent.x, parent.y, &parent.x, &parent.y);
+  parent.seat = seat_name;
+  return display;
+}
+
+wl_display *swell_wayland_display()
+{
+  swell_wayland_cancel_read();
+  return disconnected ? NULL : display;
+}
+
 struct WaylandBridge
 {
   wl_surface *surface;
-  SWELL_WaylandBuffer *buffer;
+  wl_buffer *buffer;
   wl_subsurface *subsurface = NULL;
   SWELL_WaylandWindow *top = NULL;
   int x = 0, y = 0;
@@ -1517,7 +1533,7 @@ static void position_bridge(HWND hwnd)
       return;
     }
     wl_subsurface_set_desync(view->subsurface);
-    wl_surface_attach(view->surface, view->buffer->object, 0, 0);
+    wl_surface_attach(view->surface, view->buffer, 0, 0);
     wl_surface_damage(view->surface, 0, 0, 1, 1);
   }
   if (!top) return;
@@ -1555,7 +1571,7 @@ static LRESULT wayland_bridge_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
       swell_wayland_client_forget((wl_proxy *)view->surface);
       if (view->subsurface) wl_subsurface_destroy(view->subsurface);
       wl_surface_destroy(view->surface);
-      delete view->buffer;
+      wl_buffer_destroy(view->buffer);
       delete view;
       hwnd->m_private_data = 0;
       break;
@@ -1597,14 +1613,14 @@ static LRESULT wayland_bridge_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 HWND swell_wayland_create_bridge_window(HWND parent, const RECT *rect)
 {
   if (!parent || !rect) return NULL;
-  SWELL_WaylandBuffer *buffer = allocate_buffer(1, 1, true);
+  wl_buffer *buffer = create_shm_buffer(shm, 1, 1, true);
   if (!buffer) return NULL;
   wl_surface *surface = wl_compositor_create_surface(compositor);
   wl_region *empty = surface ? wl_compositor_create_region(compositor) : NULL;
   if (!empty)
   {
     if (surface) wl_surface_destroy(surface);
-    delete buffer;
+    wl_buffer_destroy(buffer);
     return NULL;
   }
   wl_surface_set_input_region(surface, empty);
@@ -1624,23 +1640,18 @@ HWND swell_wayland_create_bridge_window(HWND parent, const RECT *rect)
 
 bool swell_wayland_bridge_available()
 {
-  if (!swell_platform_is_wayland() || !subcompositor || disconnected) return false;
-#ifdef SWELL_RUNTIME_IMPORTS
-  if (!swell_load_wlserver()) return false;
-#endif
-  return true;
+  return swell_platform_is_wayland() && subcompositor && !disconnected;
 }
 
 void *swell_wayland_open_connection()
 {
   if (!swell_wayland_bridge_available()) return NULL;
-  cancel_read();
-  return swell_wayland_client_open(display);
+  return swell_wayland_client_open(swell_wayland_display());
 }
 
 bool swell_wayland_close_connection(void *client)
 {
-  cancel_read();
+  swell_wayland_cancel_read();
   return swell_wayland_client_close((wl_display *)client);
 }
 
@@ -1816,6 +1827,7 @@ static bool create_surface(SWELL_WaylandWindow *w, SWELL_WaylandWindow *parent, 
 
 static void unlock_pointer()
 {
+  swell_xwl_set_locked_editor(NULL);
   if (!locked_view) return;
   if (release_source) g_source_remove(release_source);
   release_source = 0;
@@ -1891,6 +1903,7 @@ static void destroy_native(SWELL_WaylandWindow *w)
   swell_wayland_client_forget((wl_proxy *)w->surface);
   swell_wayland_client_forget((wl_proxy *)role_surface(w));
   if (w->frame) swell_wayland_client_forget((wl_proxy *)libdecor_frame_get_xdg_toplevel(w->frame));
+  if (w->is_view) swell_xwl_forget_press(w->surface);
   w->dead = true;
   w->mapped = false;
   retire_buffers(w);
@@ -1941,11 +1954,6 @@ static void dispatch_mouse(SWELL_WaylandWindow *w, UINT message, int x, int y, W
   if (message == WM_MOUSEHWHEEL) param = MAKEWPARAM(LOWORD(param), -(short)HIWORD(param));
   const bool pressed = message == WM_LBUTTONDOWN || message == WM_MBUTTONDOWN || message == WM_RBUTTONDOWN;
   const bool released = message == WM_LBUTTONUP || message == WM_MBUTTONUP || message == WM_RBUTTONUP;
-  if (pressed)
-  {
-    const bool modal = xw_bridge_raise_modals();
-    if (xw_bridge_dismiss_popups() || modal) return;
-  }
   HWND target = GetCapture();
   if (target && message == WM_MOUSEMOVE && (mouse_buttons & 256) &&
       (x < 0 || y < 0 || x >= w->pixel_width() || y >= w->pixel_height()) &&
@@ -1990,7 +1998,7 @@ static void notify_view_focus(SWELL_WaylandWindow *w, bool focused)
   }
 }
 
-static bool app_inactive, foreign_keyboard_focus;
+static bool app_inactive;
 static UINT_PTR app_deactivate_timer;
 
 static void set_app_active(bool active)
@@ -2047,18 +2055,16 @@ static void set_focus(SWELL_WaylandWindow *w, bool focused)
     SWELL_focused_oswindow = NULL;
 }
 
+static const char *const modifier_names[] = {XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CAPS, XKB_MOD_NAME_CTRL,
+    XKB_MOD_NAME_ALT, XKB_MOD_NAME_NUM, "Mod3", XKB_MOD_NAME_LOGO, "Mod5"};
+
 static unsigned key_modifiers()
 {
   if (!key_state) return 0;
   unsigned result = 0;
-  if (xkb_state_mod_name_is_active(key_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) result |= 1;
-  if (xkb_state_mod_name_is_active(key_state, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0) result |= 2;
-  if (xkb_state_mod_name_is_active(key_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) result |= 4;
-  if (xkb_state_mod_name_is_active(key_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) result |= 8;
-  if (xkb_state_mod_name_is_active(key_state, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) > 0) result |= 16;
-  if (xkb_state_mod_name_is_active(key_state, "Mod3", XKB_STATE_MODS_EFFECTIVE) > 0) result |= 32;
-  if (xkb_state_mod_name_is_active(key_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) result |= 64;
-  if (xkb_state_mod_name_is_active(key_state, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0) result |= 128;
+  for (unsigned i = 0; i < 8; ++i)
+    if (xkb_state_mod_name_is_active(key_state, modifier_names[i], XKB_STATE_MODS_EFFECTIVE) > 0)
+      result |= 1u << i;
   const xkb_layout_index_t group = xkb_state_serialize_layout(key_state, XKB_STATE_LAYOUT_EFFECTIVE);
   if (group != XKB_LAYOUT_INVALID) result |= (group & 3) << 13;
   return result;
@@ -2256,7 +2262,7 @@ static void dispatch_key_event(SWELL_WaylandWindow *w, HWND target,
   if (guard.valid() && !target->m_hashaddestroy) swell_im_update_candidates_location();
 }
 
-static void key_event(SWELL_WaylandWindow *w, uint32_t code, bool down)
+static void key_event(SWELL_WaylandWindow *w, uint32_t code, bool down, uint32_t serial = 0)
 {
   if (!w || !key_state) return;
   SWELL_WaylandWindowGuard guard(w);
@@ -2278,7 +2284,10 @@ static void key_event(SWELL_WaylandWindow *w, uint32_t code, bool down)
   if (xw_bridge_raise_modals())
     return;
   if (guard.valid() && hold.valid() && key_state)
+  {
+    if (down) swell_xwl_record_press(NULL, seat_name, serial);
     dispatch_key_event(w, target, key_state, code + 8, modifiers, down);
+  }
 }
 
 void swell_wayland_view_return_key(SWELL_WaylandView *view, uint32_t code, unsigned state, bool down)
@@ -2286,12 +2295,10 @@ void swell_wayland_view_return_key(SWELL_WaylandView *view, uint32_t code, unsig
   if (!view || view->dead || !view->hwnd || !key_state) return;
   xkb_state *event_state = xkb_state_new(xkb_state_get_keymap(key_state));
   if (!event_state) return;
-  static const char *names[] = {XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_CAPS, XKB_MOD_NAME_CTRL,
-      XKB_MOD_NAME_ALT, XKB_MOD_NAME_NUM, "Mod3", XKB_MOD_NAME_LOGO, "Mod5"};
   xkb_mod_mask_t mask = 0;
   for (unsigned i = 0; i < 8; ++i)
   {
-    const xkb_mod_index_t index = xkb_keymap_mod_get_index(keymap, names[i]);
+    const xkb_mod_index_t index = xkb_keymap_mod_get_index(xkb_state_get_keymap(key_state), modifier_names[i]);
     if ((state & (1U << i)) && index < sizeof(mask) * 8) mask |= 1U << index;
   }
   xkb_state_update_mask(event_state, mask, 0, 0, 0, 0, (state >> 13) & 3);
@@ -2307,7 +2314,7 @@ static unsigned axis_source;
 static void flush_axis()
 {
   SWELL_WaylandWindow *w = pointer_window;
-  if (w)
+  if (w && !host_input_blocked)
   {
     SWELL_WaylandWindowGuard guard(w);
     if (w->wheel_source != axis_source || w->wheel_modifiers != modifiers) w->wheel[0] = w->wheel[1] = 0;
@@ -2419,6 +2426,7 @@ static gboolean release_pointer_lock(gpointer)
 static void pointer_locked_cb(void *, zwp_locked_pointer_v1 *lock)
 {
   active_lock = lock;
+  if (relative_pointer) swell_xwl_set_locked_editor(locked_view->surface);
   if (lock == parent_lock && view_lock)
   {
     zwp_locked_pointer_v1_destroy(view_lock);
@@ -2432,6 +2440,7 @@ static void pointer_locked_cb(void *, zwp_locked_pointer_v1 *lock)
 static void pointer_unlocked_cb(void *, zwp_locked_pointer_v1 *lock)
 {
   if (lock != active_lock) return;
+  swell_xwl_set_locked_editor(NULL);
   active_lock = NULL;
   drag_lock_serial = 0;
   update_cursor();
@@ -2503,6 +2512,13 @@ static void pointer_button(SWELL_WaylandWindow *w, double x, double y, uint32_t 
   unsigned &buttons = from_touch ? touch_buttons : mouse_buttons;
   if (down)
   {
+    const bool modal = w->hwnd && !w->callbacks.mouse && xw_bridge_raise_modals();
+    if (w->hwnd && !w->callbacks.mouse && (xw_bridge_dismiss_popups() || modal))
+    {
+      click_window = NULL;
+      if (from_touch) touch_window = NULL;
+      return;
+    }
     popup_serial = serial;
     if (!(mouse_buttons | touch_buttons))
     {
@@ -2514,9 +2530,11 @@ static void pointer_button(SWELL_WaylandWindow *w, double x, double y, uint32_t 
     button_window = w;
     button_serial = serial;
     if (!from_touch && w->is_view) lock_hidden_pointer((SWELL_WaylandView *)w);
+    swell_xwl_record_press(w->is_view ? w->surface : NULL, seat_name, serial);
   }
   else
   {
+    if (!(buttons & mask) && !w->callbacks.mouse) return;
     buttons &= ~mask;
     ++message;
   }
@@ -2621,12 +2639,31 @@ static void pointer_motion_cb(void *, wl_pointer *, uint32_t, wl_fixed_t x, wl_f
   else pointer_motion_pending = true;
 }
 
+static bool menu_consumes_input(WDL_TypedBuf<uint32_t> &held, uint32_t code, bool down, bool in_menu)
+{
+  const int i = held.Find(code);
+  if (down && in_menu)
+  {
+    if (i < 0) held.Add(code);
+    return true;
+  }
+  if (i >= 0) held.Delete(i);
+  return !down && i >= 0;
+}
+
 static void pointer_button_cb(
     void *, wl_pointer *, uint32_t serial, uint32_t time, uint32_t button, uint32_t state)
 {
   flush_pointer_motion();
-  if (foreign_pointer_surface && state == WL_POINTER_BUTTON_STATE_PRESSED)
-    if (HWND hwnd = swell_wayland_client_window(foreign_pointer_surface)) SetFocus(hwnd);
+  static WDL_TypedBuf<uint32_t> menu_buttons;
+  if (menu_consumes_input(menu_buttons, button, state == WL_POINTER_BUTTON_STATE_PRESSED,
+          menu_pointer_grab || host_input_blocked))
+    return;
+  if (!pointer_window)
+  {
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) focus_client_surface(foreign_pointer_surface);
+    return;
+  }
   double x = pointer_x, y = pointer_y;
   SWELL_WaylandWindow *w = pointer_target(pointer_window, x, y);
   pointer_button(w, x, y, serial, time, button, state);
@@ -2685,6 +2722,46 @@ static void stop_repeat()
   repeat_key = 0;
 }
 
+template<bool Grab> static void menu_input_cb(void *data, wl_callback *callback, uint32_t)
+{
+  menu_input_parent = (wl_surface *)data;
+  menu_pointer_grab = Grab;
+  if (menu_input_parent && keyboard_window && keyboard_window->surface == menu_input_parent) stop_repeat();
+  wl_callback_destroy(callback);
+}
+
+static void host_input_cb(void *data, wl_callback *callback, uint32_t)
+{
+  host_input_blocked = GPOINTER_TO_INT(data) != 0;
+  if (host_input_blocked) stop_repeat();
+  wl_callback_destroy(callback);
+}
+
+static void sync_input(wl_display *d, const wl_callback_listener *listener, void *data)
+{
+  wl_event_queue *empty = wl_display_create_queue(d);
+  if (!empty) return;
+  if (!wl_display_prepare_read_queue(d, empty))
+  {
+    wl_callback *callback = wl_display_sync(d);
+    if (callback) wl_callback_add_listener(callback, listener, data);
+    wl_display_cancel_read(d);
+  }
+  wl_event_queue_destroy(empty);
+}
+
+void swell_wayland_set_menu_input_parent(wl_display *d, wl_surface *parent, bool grab)
+{
+  static const wl_callback_listener listeners[] = {{menu_input_cb<false>}, {menu_input_cb<true>}};
+  sync_input(d, &listeners[grab], parent);
+}
+
+void swell_wayland_block_host_input(wl_display *d, bool blocked)
+{
+  static const wl_callback_listener listener = {host_input_cb};
+  sync_input(d, &listener, GINT_TO_POINTER(blocked));
+}
+
 static gboolean repeat_key_cb(gpointer)
 {
   if (!keyboard_window)
@@ -2710,7 +2787,7 @@ static gboolean start_repeat_cb(gpointer)
 
 static void keyboard_keymap_cb(void *, wl_keyboard *, uint32_t format, int32_t fd, uint32_t size)
 {
-  if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || !size)
+  if (!key_context || format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || !size)
   {
     close(fd);
     return;
@@ -2718,20 +2795,15 @@ static void keyboard_keymap_cb(void *, wl_keyboard *, uint32_t format, int32_t f
   char *text = (char *)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
   close(fd);
   if (text == MAP_FAILED) return;
-  xkb_keymap *next =
-      xkb_keymap_new_from_string(key_context, text, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+  xkb_keymap *map = xkb_keymap_new_from_buffer(key_context, text, size, XKB_KEYMAP_FORMAT_TEXT_V1,
+      XKB_KEYMAP_COMPILE_NO_FLAGS);
   munmap(text, size);
+  if (!map) return;
+  xkb_state *next = xkb_state_new(map);
+  xkb_keymap_unref(map);
   if (!next) return;
-  xkb_state *state = xkb_state_new(next);
-  if (!state)
-  {
-    xkb_keymap_unref(next);
-    return;
-  }
   if (key_state) xkb_state_unref(key_state);
-  if (keymap) xkb_keymap_unref(keymap);
-  keymap = next;
-  key_state = state;
+  key_state = next;
 }
 
 static void keyboard_enter_cb(void *, wl_keyboard *, uint32_t serial, wl_surface *surface, wl_array *)
@@ -2758,19 +2830,31 @@ static void keyboard_leave_cb(void *, wl_keyboard *, uint32_t, wl_surface *surfa
   else update_app_focus();
 }
 
+static WDL_TypedBuf<uint32_t> menu_keys;
+
+void swell_wayland_consume_key_release(uint32_t code)
+{
+  menu_consumes_input(menu_keys, code, true, true);
+  if (repeat_key == code) stop_repeat();
+}
+
 static void keyboard_key_cb(void *, wl_keyboard *, uint32_t serial, uint32_t, uint32_t code, uint32_t state)
 {
   flush_pointer_motion();
   input_serial = popup_serial = serial;
   const bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
   if (!down && code == repeat_key) stop_repeat();
-  if (down && keyboard_window && keymap && repeat_rate > 0 && xkb_keymap_key_repeats(keymap, code + 8))
+  const bool in_menu = menu_input_parent && (!keyboard_window || keyboard_window->surface == menu_input_parent);
+  if (menu_consumes_input(menu_keys, code, down, host_input_blocked || in_menu))
+    return;
+  if (down && keyboard_window && key_state && repeat_rate > 0 &&
+      xkb_keymap_key_repeats(xkb_state_get_keymap(key_state), code + 8))
   {
     stop_repeat();
     repeat_key = code;
     repeat_source = g_timeout_add(max(1, repeat_delay), start_repeat_cb, NULL);
   }
-  key_event(keyboard_window, code, down);
+  key_event(keyboard_window, code, down, serial);
 }
 
 static void keyboard_modifiers_cb(
@@ -2806,11 +2890,13 @@ static const wl_keyboard_listener keyboard_listener = {keyboard_keymap_cb, keybo
 static void touch_down_cb(void *, wl_touch *, uint32_t serial, uint32_t time, wl_surface *surface, int32_t id,
     wl_fixed_t x, wl_fixed_t y)
 {
-  if (touch_id >= 0) return;
+  if (touch_id >= 0 || menu_pointer_grab || host_input_blocked) return;
   touch_window = window_from_surface(surface);
   if (!touch_window)
-    if (HWND hwnd = swell_wayland_client_window(surface)) SetFocus(hwnd);
-  if (!touch_window) return;
+  {
+    focus_client_surface(surface);
+    return;
+  }
   touch_id = id;
   touch_x = touch_window->pixel_coordinate(x);
   touch_y = touch_window->pixel_coordinate(y);
@@ -2898,7 +2984,6 @@ static void seat_capabilities_cb(void *, wl_seat *s, uint32_t capabilities)
     keyboard = NULL;
     keyboard_window = NULL;
     foreign_keyboard_focus = false;
-    update_app_focus();
     modifiers = 0;
     if (key_state) xkb_state_update_mask(key_state, 0, 0, 0, 0, 0, 0);
     if (compose_state) xkb_compose_state_reset(compose_state);
@@ -3013,6 +3098,7 @@ static void set_pointer_cursor(SWELL_WaylandCursor *cursor, int window_scale, bo
   }
   const int scale = (window_scale + SWELL_WAYLAND_SCALE_ONE - 1) / SWELL_WAYLAND_SCALE_ONE;
   if (!cursor_surface) cursor_surface = wl_compositor_create_surface(compositor);
+  if (!cursor_surface) return;
   wl_buffer *buffer = NULL;
   int hotspot_x = 0, hotspot_y = 0, width = 0, height = 0, buffer_scale = scale;
   wl_cursor *image = NULL;
@@ -3088,6 +3174,7 @@ static void update_cursor()
   SWELL_WaylandWindow *window = pointer_window ? pointer_window :
     dragging ? button_window : NULL;
   if (!pointer || !window || !pointer_serial) return;
+  if (!dragging && window->is_view && swell_xwl_editor_input(window->hwnd, (SWELL_WaylandView *)window)) return;
   SWELL_WaylandCursor *cursor = (SWELL_WaylandCursor *)current_cursor;
   if (!dragging && window->is_view)
   {
@@ -3130,7 +3217,7 @@ void swell_wayland_view_set_cursor(SWELL_WaylandView *view, const char *name, co
   {
     buffer = allocate_buffer(width, height, true);
     if (!buffer) return;
-    memcpy(buffer->data, pixels, buffer->length);
+    memcpy(buffer->data, pixels, buffer->length());
   }
   SWELL_WaylandCursor &cursor = view->cursor;
   cursor.name.Set(name);
@@ -3463,6 +3550,21 @@ static void wm_base_ping_cb(void *, xdg_wm_base *base, uint32_t serial)
   xdg_wm_base_pong(base, serial);
 }
 
+xdg_wm_base *swell_wayland_bind_shell(wl_registry *reg, uint32_t name, uint32_t version)
+{
+  xdg_wm_base *shell = (xdg_wm_base *)wl_registry_bind(reg, name, &xdg_wm_base_interface, version);
+  static const xdg_wm_base_listener listener = {wm_base_ping_cb};
+  if (shell) xdg_wm_base_add_listener(shell, &listener, NULL);
+  return shell;
+}
+
+void *swell_wayland_queue_wrapper(void *proxy, wl_event_queue *queue)
+{
+  wl_proxy *wrapper = proxy ? (wl_proxy *)wl_proxy_create_wrapper(proxy) : NULL;
+  if (wrapper) wl_proxy_set_queue(wrapper, queue);
+  return wrapper;
+}
+
 static void registry_global_cb(void *, wl_registry *r, uint32_t name, const char *interface, uint32_t version)
 {
   if (!strcmp(interface, wl_compositor_interface.name))
@@ -3479,11 +3581,7 @@ static void registry_global_cb(void *, wl_registry *r, uint32_t name, const char
   else if (!strcmp(interface, wl_shm_interface.name))
     shm = (wl_shm *)wl_registry_bind(r, name, &wl_shm_interface, 1);
   else if (!strcmp(interface, xdg_wm_base_interface.name))
-  {
-    wm_base = (xdg_wm_base *)wl_registry_bind(r, name, &xdg_wm_base_interface, min(version, 6U));
-    static const xdg_wm_base_listener listener = {wm_base_ping_cb};
-    xdg_wm_base_add_listener(wm_base, &listener, NULL);
-  }
+    wm_base = swell_wayland_bind_shell(r, name, min(version, 6U));
   else if (!strcmp(interface, wl_seat_interface.name) && !seat)
   {
     if (version < 3)
@@ -3532,6 +3630,14 @@ static void registry_global_cb(void *, wl_registry *r, uint32_t name, const char
   transfer_registry(name, interface, version);
 }
 
+void swell_wayland_release_seat(wl_seat *s)
+{
+  if (wl_seat_get_version(s) >= WL_SEAT_RELEASE_SINCE_VERSION)
+    wl_seat_release(s);
+  else
+    wl_seat_destroy(s);
+}
+
 static void registry_global_remove_cb(void *, wl_registry *, uint32_t name)
 {
   if (seat && name == seat_name)
@@ -3543,10 +3649,7 @@ static void registry_global_remove_cb(void *, wl_registry *, uint32_t name)
     seat_label.Set("");
     for (SWELL_WaylandWindow *w : windows) w->popup_grabbed = false;
     seat_listener.capabilities(NULL, old, 0);
-    if (wl_seat_get_version(old) >= 5)
-      wl_seat_release(old);
-    else
-      wl_seat_destroy(old);
+    swell_wayland_release_seat(old);
   }
   if (output_manager && name == output_manager_name)
   {
@@ -3586,7 +3689,7 @@ struct SWELL_WaylandDisplaySource
 };
 
 static SWELL_WaylandDisplaySource *display_source;
-static void cancel_read()
+void swell_wayland_cancel_read()
 {
   if (display_source && display_source->reading)
   {
@@ -3600,7 +3703,7 @@ static gboolean display_source_prepare_cb(GSource *base, gint *timeout)
   SWELL_WaylandDisplaySource *source = (SWELL_WaylandDisplaySource *)base;
   *timeout = -1;
   if (disconnected) return FALSE;
-  cancel_read();
+  swell_wayland_cancel_read();
   if (wl_display_prepare_read(display) != 0) return TRUE;
   source->reading = true;
   source->poll.events = G_IO_IN | G_IO_ERR | G_IO_HUP;
@@ -3610,7 +3713,7 @@ static gboolean display_source_prepare_cb(GSource *base, gint *timeout)
       source->poll.events |= G_IO_OUT;
     else
     {
-      cancel_read();
+      swell_wayland_cancel_read();
       disconnected = true;
     }
   }
@@ -3628,7 +3731,7 @@ static gboolean display_source_check_cb(GSource *base)
       if (wl_display_read_events(display) < 0) disconnected = true;
     }
     else
-      cancel_read();
+      swell_wayland_cancel_read();
   }
   return source->poll.revents != 0;
 }
@@ -3636,7 +3739,7 @@ static gboolean display_source_check_cb(GSource *base)
 static gboolean display_source_dispatch_cb(GSource *base, GSourceFunc, gpointer)
 {
   SWELL_WaylandDisplaySource *source = (SWELL_WaylandDisplaySource *)base;
-  cancel_read();
+  swell_wayland_cancel_read();
   if (source->poll.revents & (G_IO_ERR | G_IO_HUP)) disconnected = true;
   if (disconnected) return G_SOURCE_REMOVE;
   if (wl_display_dispatch_pending(display) < 0)
@@ -3666,7 +3769,7 @@ bool swell_wayland_init()
   if (initialized) return display && !disconnected;
   initialized = true;
 #ifdef SWELL_RUNTIME_IMPORTS
-  if (!swell_load_wlclient() || !swell_load_wayland() || !swell_load_xwayland()) return false;
+  if (!swell_load_wlclient() || !swell_load_wlserver() || !swell_load_wayland() || !swell_load_xwayland()) return false;
 #endif
   key_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
   const char *locale = setlocale(LC_CTYPE, NULL);
@@ -3695,6 +3798,7 @@ bool swell_wayland_init()
     return false;
   }
   layout_scale = initial_scale();
+  xwayland_buffer_scale = viewporter ? 1 : max(1, layout_scale / SWELL_WAYLAND_SCALE_ONE);
   current_cursor = SWELL_LoadCursor_wayland(IDC_ARROW);
   transfer_init();
   display_source =
@@ -3723,14 +3827,14 @@ bool swell_wayland_init()
 void SWELL_RunEvents_wayland()
 {
   if (!swell_wayland_init()) return;
-  cancel_read();
+  swell_wayland_cancel_read();
   GMainContext *context = g_main_context_default();
   const gint64 deadline = g_get_monotonic_time() + 4000;
   do
   {
     if (!g_main_context_iteration(context, FALSE)) break;
   } while (g_get_monotonic_time() < deadline);
-  cancel_read();
+  swell_wayland_cancel_read();
   update_app_focus();
 }
 
@@ -4381,7 +4485,7 @@ SWELL_WaylandView *swell_wayland_view_create(HWND owner, SWELL_WaylandView *pare
   view->callbacks = *callbacks;
   view->data = data;
   view->is_view = true;
-  view->alpha = callbacks && callbacks->draw;
+  view->alpha = callbacks->draw != NULL;
   view->role = role;
   view->scale = native_parent ? native_parent->scale : layout_scale;
   view->x = rect->left;
@@ -4428,18 +4532,6 @@ void swell_wayland_view_set_size_limits(
 void swell_wayland_view_destroy(SWELL_WaylandView *view)
 {
   destroy_native(view);
-}
-
-void swell_wayland_view_reset_gl(SWELL_WaylandView *view)
-{
-  SWELL_WaylandWindowGuard guard(view);
-  SWELL_WaylandGLBinding binding;
-  if (!guard.valid()) return;
-  view->gl_failed = false;
-  view->upload_view_bitmap = false;
-  if (view->egl_surface != EGL_NO_SURFACE && make_current(view) && view->callbacks.gl_reset)
-    view->callbacks.gl_reset(view, view->data);
-  clear_gl();
 }
 
 void swell_wayland_view_cancel_input(SWELL_WaylandView *view)
@@ -4518,6 +4610,7 @@ void swell_wayland_view_show(SWELL_WaylandView *view, bool visible)
       wl_callback_destroy(view->callback);
       view->callback = NULL;
     }
+    view->blank_size = {};
     wl_surface_attach(view->surface, NULL, 0, 0);
     wl_surface_commit(view->surface);
   }
@@ -4547,14 +4640,14 @@ void swell_wayland_view_set_title(SWELL_WaylandView *view, const char *title)
   if (view && !view->dead && view->frame) libdecor_frame_set_title(view->frame, title ? title : "");
 }
 
-static wl_region *make_region(SWELL_WaylandWindow *w, const RECT *rects, int count)
+wl_region *swell_wayland_make_region(int scale, const RECT *rects, int count)
 {
   wl_region *region = wl_compositor_create_region(compositor);
   for (int i = 0; i < count; ++i)
   {
     const RECT &r = rects[i];
-    int x = floor_scale(r.left, w->scale), y = floor_scale(r.top, w->scale);
-    wl_region_add(region, x, y, ceil_scale(r.right, w->scale) - x, ceil_scale(r.bottom, w->scale) - y);
+    int x = floor_scale(r.left, scale), y = floor_scale(r.top, scale);
+    wl_region_add(region, x, y, ceil_scale(r.right, scale) - x, ceil_scale(r.bottom, scale) - y);
   }
   return region;
 }
@@ -4562,7 +4655,7 @@ static wl_region *make_region(SWELL_WaylandWindow *w, const RECT *rects, int cou
 void swell_wayland_view_set_input_region(SWELL_WaylandView *view, const RECT *rects, int count)
 {
   if (!view || view->dead) return;
-  wl_region *region = make_region(view, rects, count);
+  wl_region *region = swell_wayland_make_region(view->scale, rects, count);
   wl_surface_set_input_region(view->surface, region);
   wl_region_destroy(region);
   commit_parent(view);
@@ -4603,9 +4696,47 @@ const char *swell_wayland_view_output(SWELL_WaylandView *view, RECT *rect)
   return NULL;
 }
 
-wl_surface *swell_wayland_view_surface(SWELL_WaylandView *view)
+uint32_t swell_wayland_input_serial()
 {
-  return view && !view->dead ? view->surface : NULL;
+  return popup_serial;
+}
+
+int swell_wayland_xwayland_buffer_scale()
+{
+  return xwayland_buffer_scale;
+}
+
+wl_surface *swell_wayland_view_surface(SWELL_WaylandView *view, int *scale)
+{
+  if (!view || view->dead) return NULL;
+  if (scale) *scale = view->scale;
+  return view->surface;
+}
+
+int swell_wayland_poll(wl_display *d, wl_event_queue *queue, pollfd *fds, unsigned count, bool read, int timeout)
+{
+  if (read && wl_display_prepare_read_queue(d, queue) != 0) return 0;
+  fds[0] = {read ? wl_display_get_fd(d) : -1, POLLIN, 0};
+  if (wl_display_flush(d) < 0)
+  {
+    if (errno != EAGAIN)
+    {
+      if (read) wl_display_cancel_read(d);
+      return -1;
+    }
+    fds[0].fd = wl_display_get_fd(d);
+    fds[0].events = (read ? POLLIN : 0) | POLLOUT;
+  }
+  int n;
+  do n = poll(fds, count, timeout); while (n < 0 && errno == EINTR);
+  if (read && n > 0 && (fds[0].revents & POLLIN) && !fds[1].revents)
+  {
+    if (wl_display_read_events(d) < 0) return -1;
+  }
+  else if (read) wl_display_cancel_read(d);
+  for (unsigned i = 0; n > 0 && i < count; ++i)
+    if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+  return n;
 }
 
 static WDL_KeyedArray<HWND, SWELL_WaylandView *> gl_views;
@@ -4841,7 +4972,7 @@ bool SWELL_SetGLContextToView_wayland(HWND hwnd)
     current_gl_view = NULL;
     if (view && !view->dead && view->mapped && view->configured)
     {
-      cancel_read();
+      swell_wayland_cancel_read();
       if ((view->egl_surface != EGL_NO_SURFACE && eglGetCurrentSurface(EGL_DRAW) == view->egl_surface) ||
           make_current(view))
       {
@@ -5911,6 +6042,13 @@ static int text_cursor, text_anchor, text_preedit_cursor;
 static RECT text_caret;
 static uint32_t text_before, text_after;
 
+static void discard_text_input()
+{
+  text_commit.Set("");
+  text_preedit.Set("");
+  text_before = text_after = 0;
+}
+
 static void text_publish()
 {
   if (!text_input || !text_dirty || !text_can_commit || !text_enabled) return;
@@ -5985,9 +6123,7 @@ void swell_oswindow_ime_focus_wayland(HWND hwnd)
   text_target = hwnd;
   text_surrounding.Set("");
   text_cursor = text_anchor = 0;
-  text_commit.Set("");
-  text_preedit.Set("");
-  text_before = text_after = 0;
+  discard_text_input();
   text_sync_focus();
 }
 
@@ -6049,6 +6185,7 @@ static void text_input_delete_surrounding_text_cb(
 
 static void text_input_done_cb(void *, zwp_text_input_v3 *, uint32_t serial)
 {
+  if (host_input_blocked) discard_text_input();
   WDL_FastString committed, preedit;
   committed.SwapContentsWith(&text_commit);
   preedit.SwapContentsWith(&text_preedit);
@@ -6120,9 +6257,7 @@ static void transfer_seat_changed()
     text_surface = NULL;
     text_enabled = false;
     text_serial = text_enabled_serial = 0;
-    text_commit.Set("");
-    text_preedit.Set("");
-    text_before = text_after = 0;
+    discard_text_input();
     swell_ime_preedit(NULL, 0);
   }
   if (seat && data_manager && !data_device)

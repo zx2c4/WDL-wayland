@@ -14,6 +14,7 @@ xcb_randr_query_version_reply
 xcb_randr_select_input
 
 "libxcb-damage.so.0"
+xcb_damage_add
 xcb_damage_create
 xcb_damage_destroy
 xcb_damage_id
@@ -21,36 +22,16 @@ xcb_damage_query_version
 xcb_damage_query_version_reply
 xcb_damage_subtract
 
-"libxcb-dri3.so.0"
-xcb_dri3_buffers_from_pixmap
-xcb_dri3_buffers_from_pixmap_offsets
-xcb_dri3_buffers_from_pixmap_reply
-xcb_dri3_buffers_from_pixmap_reply_fds
-xcb_dri3_buffers_from_pixmap_strides
-xcb_dri3_id
-xcb_dri3_query_version
-xcb_dri3_query_version_reply
-
-"libxcb-sync.so.1"
-xcb_sync_create_fence_checked
-xcb_sync_destroy_fence
-xcb_sync_reset_fence
-xcb_sync_trigger_fence
-
 "libxcb-composite.so.0"
 xcb_composite_name_window_pixmap
 xcb_composite_query_version
 xcb_composite_query_version_reply
 xcb_composite_redirect_subwindows
-xcb_composite_redirect_window
 
 "libxcb-ewmh.so.2"
-xcb_ewmh_get_atoms_reply_wipe
 xcb_ewmh_get_cardinal_reply
 xcb_ewmh_get_wm_pid
 xcb_ewmh_get_wm_user_time
-xcb_ewmh_get_wm_window_type
-xcb_ewmh_get_wm_window_type_reply
 xcb_ewmh_init_atoms
 xcb_ewmh_init_atoms_replies
 xcb_ewmh_set_active_window
@@ -86,6 +67,7 @@ xcb_xfixes_query_version
 xcb_xfixes_query_version_reply
 xcb_xfixes_select_cursor_input
 xcb_xfixes_select_selection_input
+xcb_xfixes_set_picture_clip_region
 
 "libxcb-xkb.so.1"
 xcb_xkb_latch_lock_state
@@ -93,24 +75,35 @@ xcb_xkb_use_extension
 xcb_xkb_use_extension_reply
 
 "libxcb-image.so.0"
-xcb_image_create_native
 xcb_image_destroy
 xcb_image_get
 xcb_image_get_pixel
-xcb_image_shm_get
 
 "libxcb-shm.so.0"
-xcb_shm_attach_fd_checked
+xcb_shm_create_segment
+xcb_shm_create_segment_reply
+xcb_shm_create_segment_reply_fds
 xcb_shm_detach
+xcb_shm_get_image
+xcb_shm_get_image_reply
 xcb_shm_id
-xcb_shm_query_version
-xcb_shm_query_version_reply
 
 "libxcb-render-util.so.0"
 xcb_render_util_disconnect
 xcb_render_util_find_format
+xcb_render_util_find_standard_format
 xcb_render_util_find_visual_format
 xcb_render_util_query_formats
+
+"libxcb-render.so.0"
+xcb_render_composite
+xcb_render_create_picture
+xcb_render_free_picture
+xcb_render_pictdepth_next
+xcb_render_pictdepth_visuals_iterator
+xcb_render_pictscreen_depths_iterator
+xcb_render_pictvisual_next
+xcb_render_query_pict_formats_screens_iterator
 
 "libxcb-res.so.0"
 xcb_res_client_id_value_next
@@ -131,9 +124,16 @@ xcb_shape_query_extents
 xcb_shape_query_extents_reply
 xcb_shape_query_version
 xcb_shape_query_version_reply
+xcb_shape_rectangles
 xcb_shape_select_input
 
 "libglib-2.0.so.0"
+#if !defined(G_ATOMIC_LOCK_FREE) || !defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4)
+g_atomic_int_dec_and_test
+g_atomic_int_get
+g_atomic_int_inc
+g_atomic_int_set
+#endif
 g_spawn_async_with_pipes_and_fds
 
 "libcairo.so.2"
@@ -161,6 +161,7 @@ xcb_change_property
 xcb_change_property_checked
 xcb_change_window_attributes
 xcb_change_window_attributes_checked
+xcb_clear_area
 xcb_close_font
 xcb_configure_window
 xcb_configure_window_aux
@@ -168,13 +169,18 @@ xcb_connect
 xcb_connect_to_fd
 xcb_connection_has_error
 xcb_convert_selection
+xcb_create_colormap
 xcb_create_gc
 xcb_create_glyph_cursor
 xcb_create_pixmap
 xcb_create_window
+xcb_delete_property
 xcb_destroy_window
+xcb_discard_reply
 xcb_disconnect
 xcb_flush
+xcb_format_next
+xcb_free_colormap
 xcb_free_cursor
 xcb_free_gc
 xcb_free_pixmap
@@ -216,10 +222,10 @@ xcb_query_tree_children
 xcb_query_tree_children_length
 xcb_query_tree_reply
 xcb_request_check
-xcb_screen_next
 xcb_send_event
 xcb_set_input_focus
 xcb_set_selection_owner
+xcb_setup_pixmap_formats_iterator
 xcb_setup_roots_iterator
 xcb_translate_coordinates
 xcb_translate_coordinates_reply
