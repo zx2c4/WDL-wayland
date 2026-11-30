@@ -25,7 +25,6 @@
 
 #include "swell.h"
 
-bool swell_load_wlserver();
 bool swell_load_ffi();
 
 struct wl_display;
@@ -43,9 +42,7 @@ SWELL_VST3Parent *swell_vst3_parent_view(HWND hwnd);
 SWELL_VST3Parent *swell_vst3_create_parent();
 void swell_vst3_destroy_parent(SWELL_VST3Parent *parent);
 void swell_vst3_position(SWELL_VST3Parent *parent, HWND hwnd);
-int swell_vst3_scale();
 void swell_vst3_default_cursor(HWND hwnd);
-wl_display *swell_vst3_display();
 wl_proxy *swell_vst3_parent(SWELL_VST3Parent *view, const wl_interface *type, RECT *rect);
 wl_display *swell_wayland_client_open(wl_display *session);
 bool swell_wayland_client_close(wl_display *client);

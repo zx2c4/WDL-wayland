@@ -27,23 +27,19 @@
 #include <wlclient-imports.h>
 #endif
 #include <wayland-client.h>
-#include <wayland-server-protocol.h>
+#include "xdg-shell-client-protocol.h"
+#include "viewporter-client-protocol.h"
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include <cairo-xcb.h>
-#include <epoxy/egl.h>
-#include <epoxy/gl.h>
-#include <drm_fourcc.h>
 #include <X11/Xlib.h>
 #include <X11/cursorfont.h>
 #include <X11/extensions/recordconst.h>
 #include <xcb/composite.h>
 #include <xcb/damage.h>
-#include <xcb/dri3.h>
 #include <xcb/randr.h>
 #include <xcb/record.h>
 #include <xcb/res.h>
 #include <xcb/shape.h>
-#include <xcb/sync.h>
 #include <xcb/xcb_ewmh.h>
 #include <xcb/xcb_icccm.h>
 #include <xcb/xcb_image.h>
@@ -56,6 +52,7 @@
 #include <xcb/xkb.h>
 #undef explicit
 #include <xcb/xtest.h>
+#include "../mutex.h"
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -76,6 +73,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <numeric>
 #include "swell-xwayland-bridge.h"
 #include "swell-wayland.h"
 #ifdef SWELL_WAYLAND_VST3
@@ -84,7 +82,6 @@
 #include "swell-internal.h"
 #include "../assocarray.h"
 #include "../wdlstring.h"
-#include "../mutex.h"
 
 #ifdef SWELL_RUNTIME_IMPORTS
 #include <wayland-imports.h>
@@ -92,6 +89,7 @@
 #include <xwayland-imports.h>
 #undef SWELL_DEFINE_IMPORTS
 #endif
+
 static inline xcb_screen_t *swell_xcb_screen(xcb_connection_t *connection)
 {
   return xcb_setup_roots_iterator(xcb_get_setup(connection)).data;
@@ -144,413 +142,6 @@ static inline void swell_xcb_move_resize(
 #else
 #define DEBUG_PRINT(...) ((void)0)
 #endif
-
-struct WaylandOutput
-{
-  uint32_t object, global, xdg = 0, version = 0;
-  int integer_scale = 1, width = 0, height = 0, refresh = 0, transform = 0, scale = 0;
-  RECT logical = {}, sent = {};
-  bool wl_pending = false, xdg_pending = false;
-  WaylandOutput(uint32_t id, uint32_t name) : object(id), global(name) {}
-
-  void send_geometry(WDL_TypedBuf<uint32_t> &events, int desktop_scale, POINT origin, uint32_t done)
-  {
-    if (!xdg || !scale || wl_pending || xdg_pending) return;
-    const RECT r = {swell_wayland_pixels(logical.left - origin.x, desktop_scale),
-        swell_wayland_pixels(logical.top - origin.y, desktop_scale),
-        swell_wayland_pixels(logical.right - origin.x, desktop_scale),
-        swell_wayland_pixels(logical.bottom - origin.y, desktop_scale)};
-    if (!memcmp(&sent, &r, sizeof(r))) return;
-    sent = r;
-    const uint32_t geometry[] = {xdg, 16u << 16, (uint32_t)r.left, (uint32_t)r.top,
-        xdg, (16u << 16) | 1, (uint32_t)(r.right - r.left), (uint32_t)(r.bottom - r.top)};
-    events.Add(geometry, 8);
-    if (version < 3 && done != xdg)
-    {
-      const uint32_t xdg_done[] = {xdg, (8u << 16) | 2};
-      events.Add(xdg_done, 2);
-    }
-    if (done != object)
-    {
-      const uint32_t wl_done[] = {object, (8u << 16) | WL_OUTPUT_DONE};
-      events.Add(wl_done, 2);
-    }
-  }
-};
-
-struct WaylandConnection
-{
-  wl_display *display;
-  int socket;
-  WDL_Mutex mutex;
-  WDL_PtrSet<uint32_t> registries, seats, frame_callbacks;
-  WDL_IntKeyedArray<uint32_t> output_managers;
-  WDL_PtrList<WaylandOutput> outputs;
-  int refs = 1;
-  void retain() { wdl_atomic_incr(&refs); }
-  void release()
-  {
-    if (!wdl_atomic_decr(&refs)) delete this;
-  }
-
-  WaylandConnection(wl_display *d, int fd) : display(d), socket(fd) {}
-  ~WaylandConnection()
-  {
-    close(socket);
-    wl_display_disconnect(display);
-    outputs.Empty(true);
-  }
-
-  void stop()
-  {
-    shutdown(socket, SHUT_RDWR);
-    shutdown(wl_display_get_fd(display), SHUT_RDWR);
-  }
-};
-
-struct WaylandMessage
-{
-  uint32_t header[2];
-  WDL_TypedBuf<uint32_t> body;
-  WDL_TypedBuf<int> fds;
-
-  ~WaylandMessage() { close_fds(); }
-
-  const char *registry_interface(int trailing_words) const
-  {
-    const int words = body.GetSize() - 2 - trailing_words;
-    if (words <= 0) return NULL;
-    const uint32_t length = body.Get()[1];
-    if (!length || (length - 1) / 4 != (uint32_t)(words - 1)) return NULL;
-    const char *name = (const char *)(body.Get() + 2);
-    return memchr(name, 0, length) == name + length - 1 ? name : NULL;
-  }
-
-  void close_fds()
-  {
-    for (int fd : fds) close(fd);
-    fds.Resize(0);
-  }
-
-  bool read_bytes(int socket, void *data, size_t size)
-  {
-    while (size)
-    {
-      union
-      {
-        cmsghdr align;
-        char data[CMSG_SPACE(28 * sizeof(int))];
-      } control;
-      iovec iov = {data, size};
-      msghdr msg = {};
-      msg.msg_iov = &iov;
-      msg.msg_iovlen = 1;
-      msg.msg_control = control.data;
-      msg.msg_controllen = sizeof(control.data);
-      ssize_t received = recvmsg(socket, &msg, MSG_CMSG_CLOEXEC);
-      if (received < 0 && errno == EINTR) continue;
-      if (received <= 0) return false;
-      bool good = !(msg.msg_flags & MSG_CTRUNC);
-      for (cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg))
-      {
-        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) continue;
-        const int *received_fds = (const int *)CMSG_DATA(cmsg);
-        const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        if (count && (!good || !fds.Add(received_fds, count)))
-        {
-          for (size_t i = 0; i < count; ++i) close(received_fds[i]);
-          good = false;
-        }
-      }
-      if (!good) return false;
-      data = (char *)data + received;
-      size -= received;
-    }
-    return true;
-  }
-
-  bool read(int socket)
-  {
-    if (!read_bytes(socket, header, sizeof(header))) return false;
-    const size_t size = header[1] >> 16;
-    if (size < sizeof(header) || size % 4) return false;
-    const int words = (size - sizeof(header)) / sizeof(uint32_t);
-    if (words && !body.ResizeOK(words)) return false;
-    if (!words) body.Resize(0);
-    return read_bytes(socket, body.Get(), size - sizeof(header));
-  }
-
-  bool write_bytes(int socket, const void *data, size_t size)
-  {
-    while (size)
-    {
-      iovec iov = {(void *)data, size};
-      msghdr msg = {};
-      msg.msg_iov = &iov;
-      msg.msg_iovlen = 1;
-      WDL_TypedBuf<char> control;
-      if (fds.GetSize())
-      {
-        if (!control.ResizeOK(CMSG_SPACE(fds.GetSize() * sizeof(int)))) return false;
-        msg.msg_control = control.Get();
-        msg.msg_controllen = control.GetSize();
-        cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-        cmsg->cmsg_level = SOL_SOCKET;
-        cmsg->cmsg_type = SCM_RIGHTS;
-        cmsg->cmsg_len = CMSG_LEN(fds.GetSize() * sizeof(int));
-        memcpy(CMSG_DATA(cmsg), fds.Get(), fds.GetSize() * sizeof(int));
-      }
-      ssize_t sent = sendmsg(socket, &msg, MSG_NOSIGNAL);
-      if (sent < 0 && errno == EINTR) continue;
-      if (sent <= 0) return false;
-      close_fds();
-      data = (const char *)data + sent;
-      size -= sent;
-    }
-    return true;
-  }
-
-  bool write(int socket)
-  {
-    return write_bytes(socket, header, sizeof(header)) &&
-           write_bytes(socket, body.Get(), body.GetSize() * sizeof(uint32_t));
-  }
-};
-
-static void relay_wayland(WaylandConnection *connection, bool from_server)
-{
-  const int server = wl_display_get_fd(connection->display);
-  const int source = from_server ? server : connection->socket;
-  const int destination = from_server ? connection->socket : server;
-  WaylandMessage message;
-  WDL_PtrSet<uint64_t> hidden_globals;
-  WDL_PtrSet<uint32_t> surfaces;
-  uint32_t compositor = 0;
-  WDL_TypedBuf<uint32_t> updates, frame_events;
-  bool has_viewporter = false, has_fractional_scale = false;
-  gint64 frame_time = 0;
-  for (;;)
-  {
-    if (frame_events.GetSize())
-    {
-      const gint64 remaining = frame_time - g_get_monotonic_time();
-      if (remaining <= 0)
-      {
-        if (!message.write_bytes(destination, frame_events.Get(), frame_events.GetSize() * sizeof(uint32_t))) break;
-        frame_events.Resize(0, false);
-      }
-      else
-      {
-        pollfd pfd = {source, POLLIN, 0};
-        const int result = poll(&pfd, 1, (remaining + 999) / 1000);
-        if (!result || (result < 0 && errno == EINTR)) continue;
-        if (result < 0) break;
-      }
-    }
-    if (!message.read(source)) break;
-    const uint32_t object = message.header[0], opcode = message.header[1] & 0xffff;
-    bool is_registry, skip = false, update_outputs = false;
-    const char *interface = NULL;
-    updates.Resize(0);
-    {
-      WDL_MutexLock lock(&connection->mutex);
-      if (!from_server && object == 1 && opcode == WL_DISPLAY_GET_REGISTRY && message.body.GetSize() == 1)
-        connection->registries.Insert(message.body.Get()[0]);
-      is_registry = connection->registries.Get(object) != 0;
-      if (is_registry && opcode == (from_server ? WL_REGISTRY_GLOBAL : WL_REGISTRY_BIND))
-        interface = message.registry_interface(from_server ? 1 : 2);
-
-      /* This is a bit of a nastypoo hack to work around the lack of
-       * https://gitlab.freedesktop.org/xorg/xserver/-/commit/0ca92fb4be5bdefcb70edfece31b35d1ae79eb85
-       * in Ubuntu 26.04 LTS. Until that's backported, we accept this grossness. */
-      if (!from_server && interface)
-      {
-        const int n = message.body.GetSize();
-        const uint32_t id = message.body.Get()[n - 1];
-        if (!strcmp(interface, "wl_seat")) connection->seats.Insert(id);
-        else if (!strcmp(interface, "wl_output"))
-          connection->outputs.Add(new WaylandOutput(id, message.body.Get()[0]));
-        else if (!strcmp(interface, "zxdg_output_manager_v1"))
-          connection->output_managers.Insert(id, message.body.Get()[n - 2]);
-      }
-      if (from_server && connection->seats.Get(object) && opcode == WL_SEAT_CAPABILITIES &&
-          message.body.GetSize() == 1)
-        message.body.Get()[0] &= ~WL_SEAT_CAPABILITY_POINTER;
-      if (!from_server && opcode == 1 && message.body.GetSize() == 2)
-        if (const uint32_t version = connection->output_managers.Get(object))
-          for (WaylandOutput *output : connection->outputs)
-            if (output->object == message.body.Get()[1])
-            {
-              output->xdg = message.body.Get()[0];
-              output->version = version;
-              output->logical = output->sent = {};
-              output->scale = 0;
-              output->xdg_pending = true;
-            }
-      if (from_server)
-        for (WaylandOutput *output : connection->outputs)
-        {
-          if (object == output->object)
-          {
-            output->wl_pending = opcode != WL_OUTPUT_DONE;
-            if (opcode == WL_OUTPUT_SCALE && message.body.GetSize() == 1)
-              output->integer_scale = wdl_clamp((int)message.body.Get()[0], 1, SWELL_WAYLAND_MAX_INTEGER_SCALE);
-            else if (opcode == WL_OUTPUT_MODE && message.body.GetSize() == 4 &&
-                (message.body.Get()[0] & WL_OUTPUT_MODE_CURRENT))
-            {
-              output->width = message.body.Get()[1];
-              output->height = message.body.Get()[2];
-              output->refresh = (int)message.body.Get()[3];
-            }
-            else if (opcode == WL_OUTPUT_GEOMETRY && message.body.GetSize() >= 8)
-              output->transform = message.body.Get()[message.body.GetSize() - 1];
-            if (opcode != WL_OUTPUT_DONE) break;
-            if (output->version >= 3) output->xdg_pending = false;
-          }
-          else if (object == output->xdg)
-          {
-            if (opcode <= 1 && message.body.GetSize() == 2)
-            {
-              RECT &r = output->logical;
-              const int x = (int)message.body.Get()[0], y = (int)message.body.Get()[1];
-              if (opcode == 0)
-                OffsetRect(&r, x - r.left, y - r.top);
-              else
-              {
-                r.right = r.left + x;
-                r.bottom = r.top + y;
-              }
-              output->xdg_pending = true;
-              skip = true;
-            }
-            if (opcode != 2 || output->version >= 3) break;
-            output->xdg_pending = false;
-          }
-          else continue;
-          const int width = output->logical.right - output->logical.left;
-          if (output->xdg && !output->wl_pending && !output->xdg_pending && width > 0)
-          {
-            output->scale = swell_wayland_output_scale(output->transform & 1 ? output->height : output->width,
-                has_viewporter && has_fractional_scale ? width : 0, output->integer_scale);
-            update_outputs = true;
-          }
-          break;
-        }
-      const bool deleted = from_server && object == 1 && opcode == WL_DISPLAY_DELETE_ID;
-      const bool removed = from_server && is_registry && opcode == WL_REGISTRY_GLOBAL_REMOVE;
-      if (from_server && opcode == WL_CALLBACK_DONE && connection->frame_callbacks.Get(object)) continue;
-      if ((deleted || removed) && message.body.GetSize() == 1)
-      {
-        const uint32_t id = message.body.Get()[0];
-        if (deleted)
-        {
-          if (connection->frame_callbacks.Get(id))
-          {
-            connection->frame_callbacks.Delete(id);
-            if (!frame_events.GetSize())
-            {
-              int refresh = 0;
-              for (WaylandOutput *output : connection->outputs) refresh = wdl_max(refresh, output->refresh);
-              const int interval = wdl_max(1, 1000 * G_USEC_PER_SEC / (refresh ? refresh : 60000));
-              const gint64 now = g_get_monotonic_time();
-              frame_time = now + interval - now % interval;
-            }
-            const uint32_t reply[] = {id, (12u << 16) | WL_CALLBACK_DONE, (uint32_t)(frame_time / 1000),
-                1, (12u << 16) | WL_DISPLAY_DELETE_ID, id};
-            if (!frame_events.Add(reply, 6)) break;
-            continue;
-          }
-          connection->seats.Delete(id);
-          connection->output_managers.Delete(id);
-        }
-        for (int i = connection->outputs.GetSize() - 1; i >= 0; --i)
-        {
-          WaylandOutput *output = connection->outputs.Get(i);
-          if (id == (removed ? output->global : output->object))
-          {
-            connection->outputs.Delete(i, true);
-            update_outputs = true;
-          }
-          else if (deleted && id == output->xdg)
-          {
-            output->xdg = 0;
-            output->scale = 0;
-            update_outputs = true;
-          }
-        }
-      }
-      if (update_outputs)
-      {
-        int scale = SWELL_WAYLAND_SCALE_ONE;
-        POINT origin = {};
-        for (WaylandOutput *output : connection->outputs)
-          if (output->scale)
-          {
-            scale = wdl_max(scale, output->scale);
-            origin.x = wdl_min(origin.x, output->logical.left);
-            origin.y = wdl_min(origin.y, output->logical.top);
-          }
-        for (WaylandOutput *output : connection->outputs) output->send_geometry(updates, scale, origin, object);
-      }
-    }
-    if (skip) continue;
-    if (!from_server)
-    {
-      if (interface && !strcmp(interface, "wl_compositor"))
-        compositor = message.body.Get()[message.body.GetSize() - 1];
-      else if (object == compositor && opcode == WL_COMPOSITOR_CREATE_SURFACE && message.body.GetSize() == 1)
-        surfaces.Insert(message.body.Get()[0]);
-      else if (opcode == WL_SURFACE_DESTROY && !message.body.GetSize())
-        surfaces.Delete(object);
-      else if (opcode == WL_SURFACE_FRAME && message.body.GetSize() == 1 && surfaces.Get(object))
-      {
-        WDL_MutexLock lock(&connection->mutex);
-        connection->frame_callbacks.Insert(message.body.Get()[0]);
-        message.header[0] = 1;
-        message.header[1] = (message.header[1] & 0xffff0000u) | WL_DISPLAY_SYNC;
-      }
-    }
-    if (from_server && is_registry)
-    {
-      if (interface)
-      {
-        if (!strcmp(interface, "wp_viewporter")) has_viewporter = true;
-        else if (!strcmp(interface, "wp_fractional_scale_manager_v1")) has_fractional_scale = true;
-        else if (!strcmp(interface, "xwayland_shell_v1"))
-        {
-          hidden_globals.Insert((uint64_t)object << 32 | message.body.Get()[0]);
-          continue;
-        }
-      }
-      else if (opcode == WL_REGISTRY_GLOBAL_REMOVE && message.body.GetSize() == 1)
-      {
-        const uint64_t key = (uint64_t)object << 32 | message.body.Get()[0];
-        if (hidden_globals.Get(key))
-        {
-          hidden_globals.Delete(key);
-          continue;
-        }
-      }
-    }
-    if (updates.GetSize() &&
-        !message.write_bytes(destination, updates.Get(), updates.GetSize() * sizeof(uint32_t))) break;
-    if (!message.write(destination)) break;
-  }
-  connection->stop();
-  connection->release();
-}
-
-static gpointer relay_to_server(gpointer data)
-{
-  relay_wayland((WaylandConnection *)data, false);
-  return NULL;
-}
-
-static gpointer relay_from_server(gpointer data)
-{
-  relay_wayland((WaylandConnection *)data, true);
-  return NULL;
-}
 
 #define XW_READY_FD 5
 #define XW_ABSTRACT_FD 6
@@ -871,61 +462,35 @@ static pid_t launch_xwayland(int wm, int wayland, XWaylandSocket &socket_path)
 
 static pid_t xw_spawn_xwayland(XWaylandSocket &socket_path, int *wm_fd)
 {
-  *wm_fd = -1;
-  wl_display *display = wl_display_connect(NULL);
-  if (!display) return -1;
-  int sockets[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets))
-  {
-    wl_display_disconnect(display);
-    return -1;
-  }
-  WaylandConnection *connection = new WaylandConnection(display, sockets[0]);
-  const int server = wl_display_get_fd(display);
-  const int flags = fcntl(server, F_GETFL);
   int wm[2];
-  if (flags < 0 || fcntl(server, F_SETFL, flags & ~O_NONBLOCK) < 0 ||
-      socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, wm) < 0)
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, wm) < 0) return -1;
+  const int wayland = swell_xwl_raw_start(swell_wayland_display());
+  pid_t pid = -1;
+  if (wayland >= 0)
   {
-    close(sockets[1]);
-    connection->release();
-    return -1;
+    pid = launch_xwayland(wm[1], wayland, socket_path);
+    close(wayland);
+    if (pid < 0) swell_xwl_stop();
   }
-
-  connection->retain();
-  GThread *to_server = g_thread_try_new("xwayland-send", relay_to_server, connection, NULL);
-  if (!to_server) connection->release();
-  connection->retain();
-  GThread *to_client = g_thread_try_new("xwayland-recv", relay_from_server, connection, NULL);
-  if (!to_client) connection->release();
-
-  const pid_t pid = to_server && to_client ? launch_xwayland(wm[1], sockets[1], socket_path) : -1;
   close(wm[1]);
-  close(sockets[1]);
-  if (pid > 0)
-  {
-    *wm_fd = wm[0];
-    g_thread_unref(to_server);
-    g_thread_unref(to_client);
-  }
-  else
-  {
-    close(wm[0]);
-    connection->stop();
-    if (to_server) g_thread_join(to_server);
-    if (to_client) g_thread_join(to_client);
-  }
-  connection->release();
+  if (pid < 0) close(wm[0]);
+  else *wm_fd = wm[0];
   return pid;
 }
 
 struct WMAtoms : xcb_ewmh_connection_t
 {
   xcb_atom_t WM_DELETE_WINDOW, WM_TAKE_FOCUS, WM_STATE, WM_S0;
-  xcb_atom_t _REAPERX_TIMESTAMP, _REAPERX_POPUP_PIXMAP, _XEMBED_INFO;
+  xcb_atom_t surface_id, allow_commits, _REAPERX_TIMESTAMP, _REAPERX_POPUP_PIXMAP, _XEMBED_INFO;
   xcb_atom_t XdndSelection, XdndAware, XdndEnter, XdndPosition;
   xcb_atom_t XdndStatus, XdndDrop, XdndFinished, XdndLeave, XdndActionCopy;
   xcb_atom_t uri_list, dnd_data, targets, motif_hints;
+
+  bool is_menu(xcb_atom_t type) const
+  {
+    return type == _NET_WM_WINDOW_TYPE_POPUP_MENU ||
+        type == _NET_WM_WINDOW_TYPE_MENU || type == _NET_WM_WINDOW_TYPE_DROPDOWN_MENU;
+  }
 };
 
 #define WM_STATE_WITHDRAWN 0
@@ -955,8 +520,10 @@ public:
     XEMBED_POPUP,
     DRAG_ICON
   };
+  xcb_atom_t window_type_atom(xcb_connection_t *connection, xcb_window_t window) const;
   WindowType window_type(xcb_window_t window, bool override_redirect);
-  bool window_decorated(xcb_window_t window);
+  bool window_decorated(xcb_connection_t *connection, xcb_window_t window) const;
+  void read_wm_protocols(xcb_connection_t *connection, xcb_window_t w, WMWindowState &st) const;
   bool takes_focus_on_map(xcb_window_t window) const
   {
     const WMWindowState *state = states_.GetPtr(window);
@@ -967,7 +534,7 @@ public:
     const WMWindowState *state = states_.GetPtr(window);
     return state && state->can_close;
   }
-  int xembed_mapped(xcb_window_t window);
+  int xembed_mapped(xcb_connection_t *connection, xcb_window_t window) const;
 
   static XWaylandWM *init_bridge_wm();
   static const char *display_name();
@@ -979,8 +546,13 @@ public:
   void track_window(xcb_window_t w);
   void untrack_window(xcb_window_t w);
 
+  xcb_window_t active_window() const { return g_atomic_int_get(&active_window_); }
   void set_active_window(xcb_window_t window);
   void send_take_focus(xcb_window_t w, xcb_timestamp_t t);
+  bool handle_root_event(xcb_connection_t *connection, xcb_generic_event_t *request) const;
+  void redirect_root(bool enable);
+  void capture_popup(xcb_window_t window, bool capture);
+  void set_wm_state(xcb_connection_t *connection, xcb_window_t window, int state) const;
 
   void dnd_init();
 
@@ -998,13 +570,10 @@ public:
 
 private:
   void init_atoms();
-  void set_wm_state(xcb_window_t w, int state);
-  void read_wm_protocols(xcb_window_t w, WMWindowState &st);
   void read_wm_hints(xcb_window_t w, WMWindowState &st);
 
-  bool on_map_request(xcb_map_request_event_t *ev);
-  bool on_configure_request(xcb_configure_request_event_t *ev);
-  bool handle_modal_position(const xcb_configure_request_event_t *ev);
+  void mapped(xcb_window_t window);
+  bool handle_modal_position(const xcb_configure_request_event_t *ev) const;
   bool on_unmap_notify(xcb_unmap_notify_event_t *ev);
   bool on_destroy_notify(xcb_destroy_notify_event_t *ev);
 
@@ -1024,7 +593,7 @@ private:
   uint16_t focus_sequence_ = 0;
   WDL_KeyedArrayImpl<xcb_window_t, WMWindowState> states_;
   xcb_window_t support_win_ = XCB_NONE;
-  xcb_window_t active_window_ = ~0U;
+  gint active_window_ = -1;
 
   xcb_window_t dnd_catcher_ = 0;
   int dnd_xfixes_evt_base_ = -1;
@@ -1135,6 +704,7 @@ const char *XWaylandWM::display_name()
 static gboolean xwayland_exited(gint control, GIOCondition, gpointer data)
 {
   close_xwayland(control, GPOINTER_TO_INT(data));
+  xwayland_disconnected();
   return G_SOURCE_REMOVE;
 }
 
@@ -1152,6 +722,7 @@ XWaylandWM *XWaylandWM::init_bridge_wm()
   {
     xcb_disconnect(connection);
     close_xwayland(socket_path.control, pid);
+    swell_xwl_stop();
     return NULL;
   }
 
@@ -1203,6 +774,7 @@ void XWaylandWM::init_atoms()
     xcb_atom_t *atom;
   } extra[] = {{"WM_DELETE_WINDOW", &atoms_.WM_DELETE_WINDOW}, {"WM_TAKE_FOCUS", &atoms_.WM_TAKE_FOCUS},
       {"WM_STATE", &atoms_.WM_STATE}, {"WM_S0", &atoms_.WM_S0},
+      {"WL_SURFACE_ID", &atoms_.surface_id}, {"_XWAYLAND_ALLOW_COMMITS", &atoms_.allow_commits},
       {"_REAPERX_POPUP_PIXMAP", &atoms_._REAPERX_POPUP_PIXMAP},
       {"_REAPERX_TIMESTAMP", &atoms_._REAPERX_TIMESTAMP}, {"_XEMBED_INFO", &atoms_._XEMBED_INFO},
       {"XdndSelection", &atoms_.XdndSelection}, {"XdndAware", &atoms_.XdndAware},
@@ -1237,9 +809,7 @@ void XWaylandWM::announce_wm(xcb_window_t support_win)
       atoms_._NET_WM_WINDOW_TYPE_POPUP_MENU, atoms_._NET_WM_WINDOW_TYPE_NORMAL,
       atoms_._NET_SUPPORTING_WM_CHECK, atoms_._NET_WM_NAME, atoms_._NET_WM_USER_TIME};
   xcb_ewmh_set_supported(&atoms_, 0, sizeof(supported) / sizeof(supported[0]), supported);
-  const uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY |
-                        XCB_EVENT_MASK_PROPERTY_CHANGE;
-  xcb_change_window_attributes(connection_, root_, XCB_CW_EVENT_MASK, &mask);
+  redirect_root(true);
   const uint32_t support_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
   xcb_change_window_attributes(connection_, support_win, XCB_CW_EVENT_MASK, &support_mask);
   xcb_composite_redirect_subwindows(connection_, root_, XCB_COMPOSITE_REDIRECT_MANUAL);
@@ -1247,10 +817,17 @@ void XWaylandWM::announce_wm(xcb_window_t support_win)
   xcb_flush(connection_);
 }
 
+void XWaylandWM::redirect_root(bool enable)
+{
+  const uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE |
+                        (enable ? XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT : 0);
+  xcb_change_window_attributes(connection_, root_, XCB_CW_EVENT_MASK, &mask);
+}
+
 void XWaylandWM::set_active_window(xcb_window_t window)
 {
-  if (active_window_ == window) return;
-  active_window_ = window;
+  if (active_window() == window) return;
+  g_atomic_int_set(&active_window_, window);
   xcb_ewmh_set_active_window(&atoms_, 0, window);
   xcb_flush(connection_);
 }
@@ -1263,7 +840,7 @@ void XWaylandWM::track_window(xcb_window_t w)
   st.input_hint = true;
 
   xcb_get_window_attributes_cookie_t attributes_request = xcb_get_window_attributes(connection_, w);
-  read_wm_protocols(w, st);
+  read_wm_protocols(connection_, w, st);
   read_wm_hints(w, st);
 
   uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE | XCB_EVENT_MASK_STRUCTURE_NOTIFY;
@@ -1289,12 +866,17 @@ bool XWaylandWM::handle_event(xcb_generic_event_t *ev)
 {
   if (drop_handle_event(ev)) return true;
   if (dnd_handle_event(ev)) return true;
+  if (handle_root_event(connection_, ev)) return true;
   switch (ev->response_type & 0x7f)
   {
-    case XCB_MAP_REQUEST:
-      return on_map_request((xcb_map_request_event_t *)ev);
-    case XCB_CONFIGURE_REQUEST:
-      return on_configure_request((xcb_configure_request_event_t *)ev);
+    case XCB_MAP_NOTIFY:
+    {
+      const xcb_map_notify_event_t *map = (xcb_map_notify_event_t *)ev;
+      if (!map->override_redirect && map->event == root_ &&
+          (map->window & ~xcb_get_setup(connection_)->resource_id_mask) != xcb_get_setup(connection_)->resource_id_base)
+        mapped(map->window);
+      break;
+    }
     case XCB_UNMAP_NOTIFY:
       return on_unmap_notify((xcb_unmap_notify_event_t *)ev);
     case XCB_DESTROY_NOTIFY:
@@ -1318,7 +900,7 @@ bool XWaylandWM::handle_event(xcb_generic_event_t *ev)
       WMWindowState *state = states_.GetPtr(property->window);
       if (state != NULL)
       {
-        if (property->atom == atoms_.WM_PROTOCOLS) read_wm_protocols(property->window, *state);
+        if (property->atom == atoms_.WM_PROTOCOLS) read_wm_protocols(connection_, property->window, *state);
         if (property->atom == XCB_ATOM_WM_HINTS) read_wm_hints(property->window, *state);
       }
       break;
@@ -1327,29 +909,38 @@ bool XWaylandWM::handle_event(xcb_generic_event_t *ev)
   return false;
 }
 
-bool XWaylandWM::on_map_request(xcb_map_request_event_t *ev)
+void XWaylandWM::mapped(xcb_window_t window)
 {
-  const auto time_request = xcb_ewmh_get_wm_user_time(&atoms_, ev->window);
-  track_window(ev->window);
-  xcb_map_window(connection_, ev->window);
-  set_wm_state(ev->window, WM_STATE_NORMAL);
+  const auto time_request = xcb_ewmh_get_wm_user_time(&atoms_, window);
+  track_window(window);
+  set_wm_state(connection_, window, WM_STATE_NORMAL);
   uint32_t user_time;
   const bool activate = !xcb_ewmh_get_cardinal_reply(&atoms_, time_request, &user_time, NULL) || user_time;
-  WMWindowState *state = states_.GetPtr(ev->window);
+  WMWindowState *state = states_.GetPtr(window);
   if (state)
   {
     state->focus_on_map = activate && (state->input_hint || state->take_focus);
-    if (!state->focus_on_map) return true;
-    pending_focus_ = ev->window;
+    if (!state->focus_on_map) return;
+    pending_focus_ = window;
     focus_sequence_ = xcb_change_property(connection_, XCB_PROP_MODE_APPEND, support_win_,
         atoms_._REAPERX_TIMESTAMP, XCB_ATOM_ATOM, 32, 0, NULL)
                           .sequence;
   }
-  return true;
 }
 
-bool XWaylandWM::on_configure_request(xcb_configure_request_event_t *ev)
+static WDL_TypedBuf<xcb_window_t> main_modals;
+static WDL_Mutex main_modal_mutex;
+
+bool XWaylandWM::handle_root_event(xcb_connection_t *connection, xcb_generic_event_t *request) const
 {
+  const int type = request->response_type & 0x7f;
+  if (type == XCB_MAP_REQUEST)
+  {
+    xcb_map_window(connection, ((xcb_map_request_event_t *)request)->window);
+    return true;
+  }
+  if (type != XCB_CONFIGURE_REQUEST) return false;
+  auto *ev = (xcb_configure_request_event_t *)request;
   xcb_configure_window_value_list_t values = {};
   values.x = ev->x;
   values.y = ev->y;
@@ -1360,12 +951,22 @@ bool XWaylandWM::on_configure_request(xcb_configure_request_event_t *ev)
   values.stack_mode = ev->stack_mode;
   uint16_t mask = ev->value_mask;
   const uint16_t position = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
-  if (handle_modal_position(ev)) mask &= ~position;
+  if (connection != connection_)
+  {
+    WDL_MutexLock lock(&main_modal_mutex);
+    if (main_modals.Find(ev->window) >= 0)
+    {
+      xcb_send_event(connection, false, support_win_, XCB_EVENT_MASK_NO_EVENT, (const char *)ev);
+      xcb_flush(connection);
+      return true;
+    }
+  }
+  if (connection == connection_ && handle_modal_position(ev)) mask &= ~position;
   else if (!(mask & position))
   {
     xcb_size_hints_t hints = {};
     if (xcb_icccm_get_wm_normal_hints_reply(
-            connection_, xcb_icccm_get_wm_normal_hints(connection_, ev->window), &hints, NULL) &&
+            connection, xcb_icccm_get_wm_normal_hints(connection, ev->window), &hints, NULL) &&
         (hints.flags & (XCB_ICCCM_SIZE_HINT_P_POSITION | XCB_ICCCM_SIZE_HINT_US_POSITION)))
     {
       values.x = hints.x;
@@ -1373,9 +974,9 @@ bool XWaylandWM::on_configure_request(xcb_configure_request_event_t *ev)
       mask |= position;
     }
   }
-  if (mask) xcb_configure_window_aux(connection_, ev->window, mask, &values);
+  if (mask) xcb_configure_window_aux(connection, ev->window, mask, &values);
   xcb_get_geometry_reply_t *geometry =
-      xcb_get_geometry_reply(connection_, xcb_get_geometry(connection_, ev->window), NULL);
+      xcb_get_geometry_reply(connection, xcb_get_geometry(connection, ev->window), NULL);
   if (geometry)
   {
     xcb_configure_notify_event_t event = {};
@@ -1386,10 +987,10 @@ bool XWaylandWM::on_configure_request(xcb_configure_request_event_t *ev)
     event.width = geometry->width;
     event.height = geometry->height;
     event.border_width = geometry->border_width;
-    xcb_send_event(connection_, false, ev->window, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char *)&event);
+    xcb_send_event(connection, false, ev->window, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char *)&event);
     free(geometry);
   }
-  xcb_flush(connection_);
+  xcb_flush(connection);
   return true;
 }
 
@@ -1398,7 +999,7 @@ bool XWaylandWM::on_unmap_notify(xcb_unmap_notify_event_t *ev)
   WMWindowState *state = states_.GetPtr(ev->window);
   if (!state) return false;
 
-  set_wm_state(ev->window, WM_STATE_WITHDRAWN);
+  set_wm_state(connection_, ev->window, WM_STATE_WITHDRAWN);
   if (pending_focus_ == ev->window) pending_focus_ = XCB_NONE;
 
   return false;
@@ -1422,18 +1023,18 @@ void XWaylandWM::send_take_focus(xcb_window_t w, xcb_timestamp_t t)
   xcb_send_event(connection_, false, w, XCB_EVENT_MASK_NO_EVENT, (const char *)&event);
 }
 
-void XWaylandWM::set_wm_state(xcb_window_t w, int state)
+void XWaylandWM::set_wm_state(xcb_connection_t *connection, xcb_window_t w, int state) const
 {
   const uint32_t data[] = {(uint32_t)state, XCB_NONE};
-  xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, w, atoms_.WM_STATE, atoms_.WM_STATE, 32, 2, data);
+  xcb_change_property(connection, XCB_PROP_MODE_REPLACE, w, atoms_.WM_STATE, atoms_.WM_STATE, 32, 2, data);
 }
 
-void XWaylandWM::read_wm_protocols(xcb_window_t w, WMWindowState &st)
+void XWaylandWM::read_wm_protocols(xcb_connection_t *connection, xcb_window_t w, WMWindowState &st) const
 {
   st.take_focus = st.can_close = false;
   xcb_icccm_get_wm_protocols_reply_t protocols;
   if (!xcb_icccm_get_wm_protocols_reply(
-          connection_, xcb_icccm_get_wm_protocols(connection_, w, atoms_.WM_PROTOCOLS), &protocols, NULL))
+          connection, xcb_icccm_get_wm_protocols(connection, w, atoms_.WM_PROTOCOLS), &protocols, NULL))
     return;
   for (uint32_t i = 0; i < protocols.atoms_len; ++i)
     if (protocols.atoms[i] == atoms_.WM_TAKE_FOCUS) st.take_focus = true;
@@ -1471,6 +1072,11 @@ static uint32_t client_pid(xcb_connection_t *connection, xcb_window_t window)
   return pid;
 }
 
+static bool same_x_client(xcb_connection_t *connection, xcb_window_t a, xcb_window_t b)
+{
+  return !((a ^ b) & ~xcb_get_setup(connection)->resource_id_mask);
+}
+
 bool XWaylandWM::owns_window(xcb_window_t window, xcb_window_t gui, bool include_child_processes)
 {
   if (!window || !gui) return false;
@@ -1479,8 +1085,7 @@ bool XWaylandWM::owns_window(xcb_window_t window, xcb_window_t gui, bool include
   xcb_get_property_cookie_t b = xcb_ewmh_get_wm_pid(&atoms_, gui);
   xcb_ewmh_get_cardinal_reply(&atoms_, a, &window_pid, NULL);
   xcb_ewmh_get_cardinal_reply(&atoms_, b, &gui_pid, NULL);
-  const uint32_t client_mask = ~xcb_get_setup(connection_)->resource_id_mask;
-  if ((!window_pid || !gui_pid) && (window & client_mask) == (gui & client_mask)) return true;
+  if ((!window_pid || !gui_pid) && same_x_client(connection_, window, gui)) return true;
   if (!window_pid) window_pid = client_pid(connection_, window);
   if (!gui_pid) gui_pid = client_pid(connection_, gui);
   if (window_pid && window_pid == gui_pid) return true;
@@ -1501,11 +1106,11 @@ bool XWaylandWM::owns_window(xcb_window_t window, xcb_window_t gui, bool include
   return false;
 }
 
-int XWaylandWM::xembed_mapped(xcb_window_t window)
+int XWaylandWM::xembed_mapped(xcb_connection_t *connection, xcb_window_t window) const
 {
   const xcb_atom_t atom = atoms_._XEMBED_INFO;
   xcb_get_property_reply_t *reply = xcb_get_property_reply(
-      connection_, xcb_get_property(connection_, false, window, atom, atom, 0, 2), NULL);
+      connection, xcb_get_property(connection, false, window, atom, atom, 0, 2), NULL);
   int mapped = -1;
   if (reply && reply->type == atom && reply->format == 32 && reply->value_len >= 2)
     mapped = ((const uint32_t *)xcb_get_property_value(reply))[1] & 1;
@@ -1513,16 +1118,18 @@ int XWaylandWM::xembed_mapped(xcb_window_t window)
   return mapped;
 }
 
-XWaylandWM::WindowType XWaylandWM::window_type(xcb_window_t window, bool override_redirect)
+xcb_atom_t XWaylandWM::window_type_atom(xcb_connection_t *connection, xcb_window_t window) const
 {
-  xcb_ewmh_get_atoms_reply_t types;
+  const auto request =
+      xcb_get_property(connection, false, window, atoms_._NET_WM_WINDOW_TYPE, XCB_ATOM_ATOM, 0, UINT32_MAX);
+  xcb_get_property_reply_t *reply = xcb_get_property_reply(connection, request, NULL);
   xcb_atom_t type = XCB_NONE;
-  if (xcb_ewmh_get_wm_window_type_reply(
-          &atoms_, xcb_ewmh_get_wm_window_type(&atoms_, window), &types, NULL))
+  if (reply && reply->type == XCB_ATOM_ATOM && reply->format == 32)
   {
-    for (uint32_t i = 0; i < types.atoms_len; ++i)
+    const auto *types = (const xcb_atom_t *)xcb_get_property_value(reply);
+    for (uint32_t i = 0; i < reply->value_len; ++i)
     {
-      const xcb_atom_t candidate = types.atoms[i];
+      const xcb_atom_t candidate = types[i];
       if (candidate == atoms_._NET_WM_WINDOW_TYPE_DND)
       {
         type = candidate;
@@ -1530,31 +1137,32 @@ XWaylandWM::WindowType XWaylandWM::window_type(xcb_window_t window, bool overrid
       }
       if ((!type || type == atoms_._NET_WM_WINDOW_TYPE_NORMAL) &&
           (candidate == atoms_._NET_WM_WINDOW_TYPE_NORMAL || candidate == atoms_._NET_WM_WINDOW_TYPE_DIALOG ||
-              candidate == atoms_._NET_WM_WINDOW_TYPE_UTILITY ||
-              candidate == atoms_._NET_WM_WINDOW_TYPE_POPUP_MENU ||
-              candidate == atoms_._NET_WM_WINDOW_TYPE_MENU ||
-              candidate == atoms_._NET_WM_WINDOW_TYPE_DROPDOWN_MENU ||
-              candidate == atoms_._NET_WM_WINDOW_TYPE_COMBO || candidate == atoms_._NET_WM_WINDOW_TYPE_TOOLTIP))
+              candidate == atoms_._NET_WM_WINDOW_TYPE_UTILITY || candidate == atoms_._NET_WM_WINDOW_TYPE_TOOLTIP ||
+              candidate == atoms_._NET_WM_WINDOW_TYPE_COMBO || atoms_.is_menu(candidate)))
         type = candidate;
     }
-    xcb_ewmh_get_atoms_reply_wipe(&types);
   }
+  free(reply);
+  return type;
+}
+
+XWaylandWM::WindowType XWaylandWM::window_type(xcb_window_t window, bool override_redirect)
+{
+  const xcb_atom_t type = window_type_atom(connection_, window);
   if (type == atoms_._NET_WM_WINDOW_TYPE_DND) return DRAG_ICON;
-  if (type == atoms_._NET_WM_WINDOW_TYPE_POPUP_MENU || type == atoms_._NET_WM_WINDOW_TYPE_MENU ||
-      type == atoms_._NET_WM_WINDOW_TYPE_DROPDOWN_MENU || type == atoms_._NET_WM_WINDOW_TYPE_TOOLTIP)
-    return POPUP;
-  if (override_redirect) return xembed_mapped(window) == 1 ? XEMBED_POPUP : POPUP;
+  if (atoms_.is_menu(type) || type == atoms_._NET_WM_WINDOW_TYPE_TOOLTIP) return POPUP;
+  if (override_redirect) return xembed_mapped(connection_, window) == 1 ? XEMBED_POPUP : POPUP;
   if (type == atoms_._NET_WM_WINDOW_TYPE_COMBO) return POPUP;
   if (type && (type != atoms_._NET_WM_WINDOW_TYPE_NORMAL ||
                (can_close(window) && takes_focus_on_map(window))))
     return NORMAL;
-  return window_decorated(window) ? NORMAL : POPUP;
+  return window_decorated(connection_, window) ? NORMAL : POPUP;
 }
 
-bool XWaylandWM::window_decorated(xcb_window_t window)
+bool XWaylandWM::window_decorated(xcb_connection_t *connection, xcb_window_t window) const
 {
-  xcb_get_property_reply_t *motif = xcb_get_property_reply(connection_,
-      xcb_get_property(connection_, false, window, atoms_.motif_hints, atoms_.motif_hints, 0, 5), NULL);
+  xcb_get_property_reply_t *motif = xcb_get_property_reply(connection,
+      xcb_get_property(connection, false, window, atoms_.motif_hints, atoms_.motif_hints, 0, 5), NULL);
   bool undecorated = false;
   if (motif && motif->format == 32 && motif->value_len >= 3)
   {
@@ -1893,49 +1501,33 @@ bool XWaylandWM::drop_handle_event(xcb_generic_event_t *ev)
 
 class CapturePixmap
 {
-public:
+  xcb_shm_seg_t segment = XCB_NONE;
+  cairo_surface_t *image = NULL;
+  int cached_top = 0, cached_bottom = 0;
   xcb_connection_t *connection = NULL;
-  xcb_screen_t *screen = NULL;
-  xcb_pixmap_t pixmap = 0;
-  int width = 0, height = 0;
   xcb_render_pictforminfo_t format = {};
   cairo_format_t image_format = CAIRO_FORMAT_INVALID;
+
+  void free_image();
+  bool create_image();
+
+public:
+  xcb_pixmap_t pixmap = 0;
+  int width = 0, height = 0;
 
   CapturePixmap() = default;
   CapturePixmap(const CapturePixmap &) = delete;
   CapturePixmap &operator=(const CapturePixmap &) = delete;
-  ~CapturePixmap() { reset(); }
-  void reset();
+  ~CapturePixmap();
   bool update(xcb_connection_t *conn, xcb_window_t window, xcb_pixmap_t next = XCB_NONE,
       const xcb_get_geometry_reply_t *known_geometry = NULL);
-  cairo_surface_t *surface();
+  cairo_surface_t *read(cairo_device_t *&device, bool refresh, int top, int bottom);
 };
 
-class CaptureImage
+CapturePixmap::~CapturePixmap()
 {
-  xcb_connection_t *connection = NULL;
-  xcb_image_t *image = NULL;
-  xcb_shm_segment_info_t shm = {};
-  cairo_surface_t *surface = NULL;
-  bool attached = false, disabled = false;
-
-  bool create(const CapturePixmap &pixmap);
-
-public:
-  ~CaptureImage() { reset(); }
-  void reset();
-  cairo_surface_t *read(const CapturePixmap &pixmap, bool refresh);
-};
-
-void CapturePixmap::reset()
-{
+  free_image();
   if (pixmap) xcb_free_pixmap(connection, pixmap);
-  pixmap = 0;
-  width = height = 0;
-  connection = NULL;
-  screen = NULL;
-  format = {};
-  image_format = CAIRO_FORMAT_INVALID;
 }
 
 static xcb_pixmap_t name_window_pixmap(xcb_connection_t *connection, xcb_window_t window)
@@ -1958,7 +1550,6 @@ bool CapturePixmap::update(xcb_connection_t *conn, xcb_window_t window, xcb_pixm
     const xcb_get_geometry_reply_t *known_geometry)
 {
   if (!conn || xcb_connection_has_error(conn)) return false;
-  if (connection != conn) reset();
   connection = conn;
   if (!next) next = name_window_pixmap(conn, window);
   xcb_get_window_attributes_cookie_t attributes_cookie = {};
@@ -1991,308 +1582,124 @@ bool CapturePixmap::update(xcb_connection_t *conn, xcb_window_t window, xcb_pixm
     xcb_free_pixmap(conn, next);
     return false;
   }
-  for (xcb_screen_iterator_t i = xcb_setup_roots_iterator(xcb_get_setup(conn)); i.rem; xcb_screen_next(&i))
-    if (i.data->root == geometry.root)
-    {
-      screen = i.data;
-      break;
-    }
   if (pixmap) xcb_free_pixmap(conn, pixmap);
   pixmap = next;
+  if (width != geometry.width || height != geometry.height) free_image();
   width = geometry.width;
   height = geometry.height;
-  return screen != NULL;
+  return true;
 }
 
-cairo_surface_t *CapturePixmap::surface()
+void CapturePixmap::free_image()
 {
-  return cairo_xcb_surface_create_with_xrender_format(connection, screen, pixmap, &format, width, height);
-}
-
-bool CaptureImage::create(const CapturePixmap &pixmap)
-{
-  connection = pixmap.connection;
-  if (pixmap.image_format == CAIRO_FORMAT_INVALID || pixmap.width <= 0 || pixmap.height <= 0) return false;
-  const xcb_query_extension_reply_t *extension = xcb_get_extension_data(connection, &xcb_shm_id);
-  if (!extension || !extension->present) return false;
-  xcb_shm_query_version_reply_t *version =
-      xcb_shm_query_version_reply(connection, xcb_shm_query_version(connection), NULL);
-  const bool supported =
-      version && (version->major_version > 1 || (version->major_version == 1 && version->minor_version >= 2));
-  free(version);
-  if (!supported) return false;
-  image = xcb_image_create_native(connection, pixmap.width, pixmap.height, XCB_IMAGE_FORMAT_Z_PIXMAP,
-      pixmap.format.depth, NULL, ~0U, NULL);
-  const unsigned int endian = 1;
-  if (!image || image->bpp != 32 || !image->stride || image->stride > INT_MAX ||
-      (size_t)image->height > SIZE_MAX / image->stride ||
-      image->size != (size_t)image->height * image->stride ||
-      image->byte_order != (*(const char *)&endian ? XCB_IMAGE_ORDER_LSB_FIRST : XCB_IMAGE_ORDER_MSB_FIRST))
-    return false;
-  int fd = memfd_create("swell-plugin", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-  if (fd < 0) return false;
-  if (ftruncate(fd, image->size) < 0 || fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0)
-  {
-    close(fd);
-    return false;
-  }
-  void *mapping = mmap(NULL, image->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (mapping == MAP_FAILED)
-  {
-    close(fd);
-    return false;
-  }
-  image->data = (uint8_t *)mapping;
-  shm.shmaddr = image->data;
-  shm.shmseg = xcb_generate_id(connection);
-  xcb_generic_error_t *error =
-      xcb_request_check(connection, xcb_shm_attach_fd_checked(connection, shm.shmseg, fd, false));
-  attached = !error && !xcb_connection_has_error(connection);
-  free(error);
-  if (!attached) return false;
-  surface = cairo_image_surface_create_for_data(
-      image->data, pixmap.image_format, image->width, image->height, image->stride);
-  return cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS;
-}
-
-void CaptureImage::reset()
-{
-  if (surface) cairo_surface_destroy(surface);
-  surface = NULL;
-  if (attached) xcb_shm_detach(connection, shm.shmseg);
-  attached = false;
   if (image)
   {
-    if (image->data) munmap(image->data, image->size);
-    xcb_image_destroy(image);
+    unsigned char *data = cairo_image_surface_get_data(image);
+    const size_t size = (size_t)cairo_image_surface_get_stride(image) * cairo_image_surface_get_height(image);
+    cairo_surface_destroy(image);
+    munmap(data, size);
+    image = NULL;
   }
+  if (segment) xcb_shm_detach(connection, segment);
+  segment = XCB_NONE;
+  cached_top = cached_bottom = 0;
+}
+
+bool CapturePixmap::create_image()
+{
+  const auto *ext = xcb_get_extension_data(connection, &xcb_shm_id);
+  if (!ext || !ext->present) return false;
+  const int stride = cairo_format_stride_for_width(image_format, width);
+  if (stride <= 0 || (uint64_t)stride * height > UINT32_MAX) return false;
+  const xcb_setup_t *setup = xcb_get_setup(connection);
+  const int order = G_BYTE_ORDER == G_LITTLE_ENDIAN ? XCB_IMAGE_ORDER_LSB_FIRST : XCB_IMAGE_ORDER_MSB_FIRST;
+  if (setup->image_byte_order != order) return false;
+  xcb_format_iterator_t fmt = xcb_setup_pixmap_formats_iterator(setup);
+  while (fmt.rem && fmt.data->depth != format.depth) xcb_format_next(&fmt);
+  if (!fmt.rem || fmt.data->bits_per_pixel != 32 || fmt.data->scanline_pad > 32) return false;
+
+  const uint32_t size = (uint32_t)stride * height;
+  const xcb_shm_seg_t id = xcb_generate_id(connection);
+  auto *reply = xcb_shm_create_segment_reply(
+      connection, xcb_shm_create_segment(connection, id, size, false), NULL);
+  if (!reply) return false;
+  segment = id;
+  int *fds = xcb_shm_create_segment_reply_fds(connection, reply);
+  void *data = reply->nfd == 1 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0) : MAP_FAILED;
+  for (unsigned i = 0; i < reply->nfd; ++i) close(fds[i]);
+  free(reply);
+  if (data == MAP_FAILED) return false;
+
+  image = cairo_image_surface_create_for_data((unsigned char *)data, image_format, width, height, stride);
+  if (cairo_surface_status(image) == CAIRO_STATUS_SUCCESS) return true;
+  cairo_surface_destroy(image);
   image = NULL;
-  shm = {};
-  connection = NULL;
+  munmap(data, size);
+  return false;
 }
 
-cairo_surface_t *CaptureImage::read(const CapturePixmap &pixmap, bool refresh)
+cairo_surface_t *CapturePixmap::read(cairo_device_t *&device, bool refresh, int top, int bottom)
 {
-  if (disabled) return NULL;
-  if (image &&
-      (connection != pixmap.connection || image->width != pixmap.width || image->height != pixmap.height))
-    reset();
-  if (image && !refresh) return cairo_surface_reference(surface);
-  if (!image && !create(pixmap))
+  if (refresh) cached_top = cached_bottom = 0;
+  top = wdl_clamp(top, 0, INT16_MAX);
+  bottom = min(height, bottom);
+  if (top >= bottom) return NULL;
+  if (image_format != CAIRO_FORMAT_INVALID)
   {
-    reset();
-    disabled = true;
-    return NULL;
-  }
-  cairo_surface_flush(surface);
-  if (!xcb_image_shm_get(connection, pixmap.pixmap, image, shm, 0, 0, ~0U))
-  {
-    reset();
-    disabled = true;
-    return NULL;
-  }
-  cairo_surface_mark_dirty(surface);
-  return cairo_surface_reference(surface);
-}
-
-class CaptureGL
-{
-  xcb_connection_t *connection = NULL;
-  xcb_sync_fence_t fence = 0;
-  EGLContext context = EGL_NO_CONTEXT;
-  GLuint texture = 0, framebuffer = 0;
-  bool disabled = false;
-
-public:
-  ~CaptureGL() { reset(); }
-  void reset();
-  bool draw(const CapturePixmap &pixmap, int width, int height, int x, int y);
-};
-
-struct CaptureDmaBuf
-{
-  xcb_dri3_buffers_from_pixmap_reply_t *reply = NULL;
-  int *fds = NULL;
-
-  ~CaptureDmaBuf()
-  {
-    if (fds)
-      for (int i = 0; i < reply->nfd; ++i) close(fds[i]);
-    free(reply);
-  }
-
-  bool get(xcb_connection_t *connection, xcb_pixmap_t pixmap, xcb_sync_fence_t &fence)
-  {
-    if (!connection || xcb_connection_has_error(connection)) return false;
-    xcb_generic_error_t *error = NULL;
-    if (!fence)
+    if (image || create_image())
     {
-      const xcb_query_extension_reply_t *extension = xcb_get_extension_data(connection, &xcb_dri3_id);
-      if (!extension || !extension->present) return false;
-      xcb_dri3_query_version_reply_t *version =
-          xcb_dri3_query_version_reply(connection, xcb_dri3_query_version(connection, 1, 2), &error);
-      bool supported =
-          !error && version &&
-          (version->major_version > 1 || (version->major_version == 1 && version->minor_version >= 2));
-      free(version);
-      free(error);
-      if (!supported) return false;
-      xcb_sync_fence_t id = xcb_generate_id(connection);
-      error = xcb_request_check(connection, xcb_sync_create_fence_checked(connection, pixmap, id, true));
-      supported = !error && !xcb_connection_has_error(connection);
-      free(error);
-      if (!supported) return false;
-      fence = id;
-    }
-    xcb_sync_reset_fence(connection, fence);
-    xcb_sync_trigger_fence(connection, fence);
-    error = NULL;
-    reply = xcb_dri3_buffers_from_pixmap_reply(
-        connection, xcb_dri3_buffers_from_pixmap(connection, pixmap), &error);
-    if (reply) fds = xcb_dri3_buffers_from_pixmap_reply_fds(connection, reply);
-    bool supported = !error && reply && reply->nfd > 0 && reply->nfd <= 4;
-    free(error);
-    return supported;
-  }
-
-  EGLImageKHR import(EGLDisplay display)
-  {
-    if (!epoxy_has_egl_extension(display, "EGL_EXT_image_dma_buf_import")) return EGL_NO_IMAGE_KHR;
-    const bool modifiers = epoxy_has_egl_extension(display, "EGL_EXT_image_dma_buf_import_modifiers");
-    if (!modifiers && reply->modifier != DRM_FORMAT_MOD_INVALID && reply->modifier != DRM_FORMAT_MOD_LINEAR)
-      return EGL_NO_IMAGE_KHR;
-    const uint32_t *strides = xcb_dri3_buffers_from_pixmap_strides(reply);
-    const uint32_t *offsets = xcb_dri3_buffers_from_pixmap_offsets(reply);
-    static const EGLint planes[][5] = {
-        {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT,
-            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
-        {EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT,
-            EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT},
-        {EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT,
-            EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT},
-        {EGL_DMA_BUF_PLANE3_FD_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT,
-            EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT}};
-    EGLint attrs[6 + 4 * 10 + 1] = {EGL_WIDTH, reply->width, EGL_HEIGHT, reply->height,
-        EGL_LINUX_DRM_FOURCC_EXT, (EGLint)DRM_FORMAT_XRGB8888};
-    int count = 6;
-    for (int i = 0; i < reply->nfd; ++i)
-    {
-      if (strides[i] > INT_MAX || offsets[i] > INT_MAX) return EGL_NO_IMAGE_KHR;
-      attrs[count++] = planes[i][0];
-      attrs[count++] = fds[i];
-      attrs[count++] = planes[i][1];
-      attrs[count++] = offsets[i];
-      attrs[count++] = planes[i][2];
-      attrs[count++] = strides[i];
-      if (modifiers && reply->modifier != DRM_FORMAT_MOD_INVALID)
+      if (top >= cached_top && bottom <= cached_bottom) return cairo_surface_reference(image);
+      cairo_surface_flush(image);
+      const uint32_t offset = (uint32_t)cairo_image_surface_get_stride(image) * top;
+      auto *reply = xcb_shm_get_image_reply(connection, xcb_shm_get_image(connection, pixmap, 0, top,
+          width, bottom - top, ~0U, XCB_IMAGE_FORMAT_Z_PIXMAP, segment, offset), NULL);
+      if (reply)
       {
-        attrs[count++] = planes[i][3];
-        attrs[count++] = reply->modifier;
-        attrs[count++] = planes[i][4];
-        attrs[count++] = reply->modifier >> 32;
+        free(reply);
+        cached_top = top;
+        cached_bottom = bottom;
+        cairo_surface_mark_dirty_rectangle(image, 0, top, width, bottom - top);
+        return cairo_surface_reference(image);
       }
     }
-    attrs[count] = EGL_NONE;
-    return eglCreateImageKHR(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, attrs);
+    free_image();
+    image_format = CAIRO_FORMAT_INVALID;
   }
-};
-
-void CaptureGL::reset()
-{
-  if (fence && connection)
-  {
-    xcb_sync_destroy_fence(connection, fence);
-    xcb_flush(connection);
-  }
-  fence = 0;
-  connection = NULL;
-  if (context != EGL_NO_CONTEXT && context == eglGetCurrentContext())
-  {
-    glDeleteFramebuffers(1, &framebuffer);
-    glDeleteTextures(1, &texture);
-  }
-  context = EGL_NO_CONTEXT;
-  texture = framebuffer = 0;
-}
-
-bool CaptureGL::draw(const CapturePixmap &pixmap, int width, int height, int x, int y)
-{
-  if (disabled || pixmap.image_format == CAIRO_FORMAT_INVALID) return false;
-  const EGLContext current = eglGetCurrentContext();
-  const EGLDisplay display = eglGetCurrentDisplay();
-  if (current == EGL_NO_CONTEXT || display == EGL_NO_DISPLAY) return false;
-  if (context != EGL_NO_CONTEXT && context != current)
-  {
-    disabled = true;
-    return false;
-  }
-  context = current;
-  connection = pixmap.connection;
-  CaptureDmaBuf buffer;
-  const int w = pixmap.width, h = pixmap.height;
-  bool success =
-      buffer.get(connection, pixmap.pixmap, fence) && buffer.reply->width == w && buffer.reply->height == h &&
-      buffer.reply->bpp == 32 && buffer.reply->depth == pixmap.format.depth &&
-      epoxy_gl_version() >= (epoxy_is_desktop_gl() ? 32 : 30) && epoxy_has_gl_extension("GL_OES_EGL_image");
-  if (success)
-  {
-    EGLImageKHR image = buffer.import(display);
-    success = image != EGL_NO_IMAGE_KHR;
-    if (success)
-    {
-      if (!texture)
-      {
-        glGenTextures(1, &texture);
-        glGenFramebuffers(1, &framebuffer);
-      }
-      glBindTexture(GL_TEXTURE_2D, texture);
-      glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
-      eglDestroyImageKHR(display, image);
-      glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
-      glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-      success = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-      if (success)
-      {
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glDrawBuffer(GL_BACK);
-        glDisable(GL_SCISSOR_TEST);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glClearColor(0, 0, 0, 0);
-        glClear(GL_COLOR_BUFFER_BIT);
-        const int copy_width = min(width, w - x), copy_height = min(height, h - y);
-        if (copy_width > 0 && copy_height > 0)
-          glBlitFramebuffer(x, y, x + copy_width, y + copy_height, 0, height, copy_width,
-              height - copy_height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-      }
-      glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      success = success && glGetError() == GL_NO_ERROR;
-    }
-  }
-  if (!success)
-  {
-    reset();
-    disabled = true;
-  }
-  return success;
+  cairo_surface_t *surface = cairo_xcb_surface_create_with_xrender_format(
+      connection, swell_xcb_screen(connection), pixmap, &format, width, height);
+  if (!device) device = cairo_device_reference(cairo_surface_get_device(surface));
+  return surface;
 }
 
 static void xw_size(HWND hwnd);
 
+template<class T> static T *find_xwindow(WDL_PtrList<T> &windows, xcb_window_t id)
+{
+  for (T *w : windows)
+    if (w->x11_win == id) return w;
+  return NULL;
+}
+
+struct MenuEditor
+{
+  PopupParent parent;
+  xcb_window_t gui = 0, plugin = 0;
+  gint *dialogs = NULL;
+  int source_x = 0, source_y = 0;
+};
+
 struct Capture
 {
-  CapturePixmap pixmap;
-  CaptureImage image;
-  CaptureGL gl;
   cairo_device_t *cairo_device = NULL;
   xcb_connection_t *connection = NULL;
-  xcb_window_t parent_win = 0, plugin_win = 0, gui_win = 0;
+  xcb_window_t frame_win = 0, parent_win = 0, plugin_win = 0, gui_win = 0;
   uint32_t sequence = 0;
-  bool pixmap_dirty = true;
   SWELL_WaylandView *view = NULL;
   HWND hwnd = NULL;
-  xcb_damage_damage_t damage = 0;
   SWELL_WaylandView *popup_canvas = NULL;
-  bool pointer_aligned = false;
+  bool local_client = false, pointer_aligned = false;
+  MenuEditor worker_editor;
+  gint worker_dialogs = 0;
   cairo_rectangle_int_t monitor_bounds = {};
   RECT canvas = {};
   int native_x = 0, native_y = 0;
@@ -2308,11 +1715,9 @@ struct Capture
   {
     xcb_window_t x11_win = 0;
     CapturePixmap pixmap;
-    CaptureImage image;
-    bool pixmap_dirty = true;
+    bool pixmap_dirty = true, need_pixmap = true;
     xcb_pixmap_t pending_pixmap = XCB_NONE;
     xcb_get_geometry_reply_t pending_geometry = {};
-    RECT dirty_rect = {}, pending_rect = {};
     int x = 0, y = 0, w = 0, h = 0, border = 0;
     xcb_damage_damage_t damage = 0;
     bool xembed = false;
@@ -2320,6 +1725,7 @@ struct Capture
     WDL_TypedBuf<xcb_rectangle_t> shape, input;
 
     RECT bounds() const { return {x - border, y - border, x + w + border, y + h + border}; }
+    bool is_menu() const { return input.GetSize(); }
   };
   WDL_PtrList_DeleteOnDestroy<PopupWin> popups;
 
@@ -2328,7 +1734,6 @@ struct Capture
     Capture *cap = NULL;
     xcb_window_t x11_win = 0;
     CapturePixmap pixmap;
-    CaptureImage image;
     bool pixmap_dirty = true;
     SWELL_WaylandView *view = NULL;
     bool fullscreen = false;
@@ -2340,16 +1745,18 @@ struct Capture
 
 struct XWaylandBridge
 {
+  wl_subsurface *direct = NULL;
+  uint32_t surface_id = 0;
   struct SWELL_VST3Parent *native = NULL;
   xcb_connection_t *connection = NULL;
-  xcb_window_t parent = 0;
+  xcb_window_t parent = 0, frame = 0;
   xcb_atom_t monitor = XCB_NONE;
   cairo_rectangle_int_t monitor_bounds = {};
   Capture *cap = NULL;
   GSource *event_source = NULL;
   SWELL_WaylandView *view = NULL;
   HWND host = NULL;
-  int source_x = 0, source_y = 0;
+  RECT clip = {};
   bool placed = false, has_last_size_pos = false, external_gl = false;
   RECT last_size_pos = {};
 };
@@ -2489,9 +1896,30 @@ static void invalidate_view(SWELL_WaylandView *view, int x, int y, int w, int h)
   swell_wayland_view_invalidate(view, &r);
 }
 
+static void update_worker_editor(Capture *c);
+static void forget_worker_editor(Capture *c);
+static gint menu_owner, dialog_count;
+
+void swell_xwl_enter_editor(uint32_t window)
+{
+  xcb_connection_t *connection = wm_connection();
+  if (connection && !g_atomic_int_get(&menu_owner) && !g_atomic_int_get(&dialog_count))
+  {
+    swell_xcb_raise(connection, window);
+    swell_xcb_sync(connection);
+  }
+}
+
+static bool worker_has_window(Capture *c)
+{
+  return (c->plugin_win && (xcb_window_t)g_atomic_int_get(&menu_owner) == c->plugin_win) ||
+      g_atomic_int_get(&c->worker_dialogs);
+}
+
 static void set_active_capture(Capture *c)
 {
   g_active_capture = c;
+  if (c) update_worker_editor(c);
   if (g_wm) g_wm->set_active_window(c ? (c->gui_win ? c->gui_win : c->plugin_win) : XCB_NONE);
 }
 
@@ -2558,55 +1986,19 @@ static void update_gui_window(Capture *c)
   xcb_window_t gui = first_child(c->connection, c->plugin_win);
   if (!gui) gui = c->plugin_win;
   if (gui == c->gui_win) return;
-  auto old = g_captures.Get(c->gui_win);
-  if (c->gui_win != c->plugin_win && old != NULL && old == c) g_captures.Delete(c->gui_win);
+  const bool local = client_pid(c->connection, gui) == (unsigned)getpid();
+  if (c->local_client && !local) forget_worker_editor(c);
+  c->local_client = local;
   c->gui_win = gui;
-  g_captures.Insert(gui, c);
 }
 
-static void register_capture(Capture *c)
+static Capture *find_capture(xcb_window_t window)
 {
-  g_captures.Insert(c->parent_win, c);
-  g_captures.Insert(c->plugin_win, c);
-  if (c->gui_win) g_captures.Insert(c->gui_win, c);
-}
-
-static void unregister_capture(Capture *c)
-{
-  for (int i = g_captures.GetSize() - 1; i >= 0; --i)
-    if (g_captures.Enumerate(i) == c) g_captures.DeleteByIndex(i);
-}
-
-static Capture *find_capture(xcb_window_t w)
-{
-  return g_captures.Get(w);
-}
-
-static bool update_pixmap(Capture *c)
-{
-  if (!c || !c->connection || !c->plugin_win) return false;
-
-  if (!c->pixmap.update(c->connection, c->plugin_win)) return false;
-  c->pixmap_dirty = false;
-  return true;
-}
-
-static void refresh_pixmap(Capture *c)
-{
-  if (!c) return;
-  c->pixmap_dirty = true;
-  if (c->view) swell_wayland_view_invalidate(c->view);
-}
-
-static cairo_surface_t *read_pixels(Capture *c, CapturePixmap &pixmap, CaptureImage &image, bool refresh)
-{
-  cairo_surface_t *surface = image.read(pixmap, refresh);
-  if (!surface)
-  {
-    surface = pixmap.surface();
-    if (!c->cairo_device) c->cairo_device = cairo_device_reference(cairo_surface_get_device(surface));
-  }
-  return surface;
+  if (!window) return NULL;
+  if (Capture *c = g_captures.Get(window)) return c;
+  for (const auto &kv : g_captures)
+    if (kv.val->plugin_win == window || kv.val->gui_win == window) return kv.val;
+  return NULL;
 }
 
 static xcb_window_t s_pointer_window;
@@ -2643,27 +2035,23 @@ static void resume_pointer()
 
 static void raise_window(xcb_window_t window)
 {
+  if (g_atomic_int_get(&menu_owner)) return;
   for (const auto &kv : g_captures)
-  {
-    const Capture *c = kv.val;
-    if (kv.key != c->parent_win) continue;
-    if (c->popups.GetSize()) return;
-  }
+    if (kv.val->popups.GetSize()) return;
   swell_xcb_raise(wm_connection(), window);
 }
 
 static void forward_motion(Capture *c, int x, int y, int state)
 {
   resume_pointer();
-  raise_window(c->parent_win);
+  raise_window(c->frame_win);
   int rx = 0, ry = 0;
   swell_xcb_translate(wm_connection(), c->plugin_win, swell_xcb_screen(c->connection)->root, x, y, &rx, &ry);
   fake_motion(c->connection, rx, ry, state);
 }
 
-static void update_popup_shape(Capture::PopupWin &popup)
+static void update_popup_shape(xcb_connection_t *connection, Capture::PopupWin &popup)
 {
-  xcb_connection_t *connection = wm_connection();
   const int border = popup.border;
   xcb_window_t window = popup.x11_win;
   if (border)
@@ -2762,38 +2150,26 @@ static void update_canvas_cursor(Capture *c, bool force = false)
   }
 }
 
-static const Capture::PopupWin *adjacent_menu(const Capture *c, const Capture::PopupWin &p, int count)
+template<class T> static POINT popup_offset(const WDL_PtrList<T> &popups, const RECT &canvas, int index, bool shadow)
 {
-  const RECT r = p.bounds();
-  const Capture::PopupWin *nearest = NULL;
+  const RECT r = popups.Get(index)->bounds();
+  const int w = r.right - r.left, h = r.bottom - r.top;
+  const T *parent = NULL;
   int distance = INT_MAX;
-  while (count > 0)
+  for (int i = shadow ? popups.GetSize() : index; i > 0;)
   {
-    const auto *m = c->popups.Get(--count);
-    if (!m->input.GetSize()) continue;
+    const T *m = popups.Get(--i);
+    if (!m->is_menu()) continue;
     const RECT b = m->bounds();
     const int dx = wdl_max(r.left, b.left) - wdl_min(r.right, b.right);
     const int dy = wdl_max(r.top, b.top) - wdl_min(r.bottom, b.bottom);
     const int d = dx == 0 ? dy : dy == 0 ? dx : wdl_max(dx, 0) + wdl_max(dy, 0);
     if (d < distance)
     {
-      nearest = m;
+      parent = m;
       distance = d;
     }
   }
-  return nearest;
-}
-
-static POINT popup_offset(const Capture *c, const Capture::PopupWin &p, const RECT &monitor, int index)
-{
-  const RECT r = p.bounds(), &canvas = c->canvas;
-  const int w = r.right - r.left, h = r.bottom - r.top;
-  RECT visible;
-  if (!IntersectRect(&visible, &monitor, &r)) return {};
-  const bool shadow = !p.input.GetSize();
-  if (!shadow && (p.input.GetSize() != 1 || p.input.Get()[0].width != w || p.input.Get()[0].height != h))
-    return {};
-  const auto *parent = adjacent_menu(c, p, shadow ? c->popups.GetSize() : index);
   POINT offset = parent ? parent->offset : POINT{};
   if (shadow) return offset;
   int left = r.left + offset.x, top = r.top + offset.y;
@@ -2820,7 +2196,12 @@ static void fit_canvas_popups(Capture *c)
     {
       auto &p = *c->popups.Get(i);
       if ((!p.input.GetSize()) != shadows) continue;
-      const POINT offset = popup_offset(c, p, monitor, i);
+      RECT r = p.bounds(), visible;
+      const auto *input = p.input.Get();
+      POINT offset = {};
+      if (IntersectRect(&visible, &monitor, &r) &&
+          (shadows || (p.input.GetSize() == 1 && input->width == r.right - r.left && input->height == r.bottom - r.top)))
+        offset = popup_offset(c->popups, c->canvas, i, shadows);
       if (offset.x == p.offset.x && offset.y == p.offset.y) continue;
       RECT next = p.bounds(), old = next;
       OffsetRect(&old, p.offset.x, p.offset.y);
@@ -2860,31 +2241,13 @@ static void canvas_update_input(Capture *c)
   swell_wayland_view_set_input_region(c->popup_canvas, rects, 4);
 }
 
-static void leave_pointer(Capture *c, xcb_window_t window, int state)
-{
-  if ((state & (XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 | XCB_BUTTON_MASK_3 | XCB_BUTTON_MASK_4 |
-                   XCB_BUTTON_MASK_5)) ||
-      has_input_popup(c))
-    return;
-  xcb_query_pointer_reply_t *pointer = xcb_query_pointer_reply(
-      c->connection, xcb_query_pointer(c->connection, swell_xcb_screen(c->connection)->root), NULL);
-  if (pointer)
-  {
-    if (pointer->child == window)
-      park_pointer(0, 0);
-    else
-      park_pointer(pointer->root_x, pointer->root_y);
-    free(pointer);
-  }
-}
-
 bool xw_bridge_raise_modals()
 {
-  bool any = false;
+  bool any = g_atomic_int_get(&dialog_count) != 0;
   for (const auto &kv : g_captures)
   {
     Capture *c = kv.val;
-    if (kv.key != c->parent_win || !c->hwnd) continue;
+    if (!c->hwnd) continue;
     for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
     {
       Capture::ModalWin &m = *c->modals.Get(modal_idx);
@@ -2900,20 +2263,32 @@ bool xw_bridge_raise_modals()
   return any;
 }
 
-static xcb_window_t input_focus_in(xcb_connection_t *connection, xcb_window_t parent)
+static xcb_window_t input_focus(xcb_connection_t *connection)
 {
   xcb_get_input_focus_reply_t *reply =
       xcb_get_input_focus_reply(connection, xcb_get_input_focus(connection), NULL);
   const xcb_window_t focus = reply ? reply->focus : XCB_NONE;
   free(reply);
+  return focus;
+}
+
+static xcb_window_t window_parent(xcb_connection_t *connection, xcb_window_t window)
+{
+  xcb_query_tree_reply_t *tree =
+      xcb_query_tree_reply(connection, xcb_query_tree(connection, window), NULL);
+  const xcb_window_t parent = tree ? tree->parent : XCB_NONE;
+  free(tree);
+  return parent;
+}
+
+static xcb_window_t input_focus_in(xcb_connection_t *connection, xcb_window_t parent)
+{
+  const xcb_window_t focus = input_focus(connection);
   xcb_window_t window = focus;
   for (int depth = 0; window > XCB_INPUT_FOCUS_POINTER_ROOT && depth < 64; ++depth)
   {
     if (window == parent) return focus;
-    xcb_query_tree_reply_t *tree =
-        xcb_query_tree_reply(connection, xcb_query_tree(connection, window), NULL);
-    window = tree ? tree->parent : XCB_NONE;
-    free(tree);
+    window = window_parent(connection, window);
   }
   return XCB_NONE;
 }
@@ -2945,21 +2320,16 @@ static void send_scroll(xcb_connection_t *connection, int x, int y)
 
 static void update_xembed(Capture *c)
 {
-  const int mapped = g_wm->xembed_mapped(c->plugin_win);
+  const int mapped = g_wm->xembed_mapped(c->connection, c->plugin_win);
   if (mapped < 0) return;
   if (mapped)
     xcb_map_window(c->connection, c->plugin_win);
   else
-  {
     xcb_unmap_window(c->connection, c->plugin_win);
-    c->pixmap.reset();
-  }
-  refresh_pixmap(c);
   xcb_flush(c->connection);
 }
 
-static Capture *setup_capture(
-    xcb_connection_t *connection, xcb_window_t parent_win, xcb_window_t plugin_win, HWND hwnd)
+static Capture *setup_capture(XWaylandBridge *bridge, xcb_window_t plugin_win, HWND hwnd)
 {
   const uint32_t events =
       XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
@@ -2968,14 +2338,16 @@ static Capture *setup_capture(
   xcb_query_tree_reply_t *tree =
       xcb_query_tree_reply(wm_connection(), xcb_query_tree(wm_connection(), plugin_win), NULL);
   xcb_generic_error_t *error = xcb_request_check(wm_connection(), subscription);
-  const bool valid = tree && tree->parent == parent_win && !error;
+  const bool valid = tree && tree->parent == bridge->parent && !error;
   free(tree);
   free(error);
   if (!valid) return NULL;
 
   Capture *c = new Capture();
+  xcb_connection_t *connection = bridge->connection;
   c->connection = connection;
-  c->parent_win = parent_win;
+  c->frame_win = bridge->frame;
+  c->parent_win = bridge->parent;
   c->plugin_win = plugin_win;
   c->sequence = subscription.sequence;
   c->hwnd = hwnd;
@@ -2983,21 +2355,14 @@ static Capture *setup_capture(
   xcb_xfixes_change_save_set(connection, XCB_SET_MODE_INSERT, XCB_XFIXES_SAVE_SET_TARGET_ROOT,
       XCB_XFIXES_SAVE_SET_MAPPING_UNMAP, plugin_win);
 
-  xcb_composite_redirect_window(connection, plugin_win, XCB_COMPOSITE_REDIRECT_AUTOMATIC);
   xcb_map_window(connection, plugin_win);
 
-  update_pixmap(c);
-
-  c->damage = create_damage(plugin_win);
-
-  register_capture(c);
-  DEBUG_PRINT("[XW] setup parent=0x%lx plugin=0x%lx (auto-composite, pixmap=0x%lx)\n",
-      (unsigned long)parent_win, (unsigned long)plugin_win, (unsigned long)c->pixmap.pixmap);
+  g_captures.Insert(c->parent_win, c);
   return c;
 }
 
-static void canvas_remove_popup(Capture *c, xcb_window_t window);
-static void modal_remove(Capture *c, xcb_window_t window);
+static void canvas_remove_popup(Capture *c, Capture::PopupWin *popup);
+static void modal_remove(Capture *c, Capture::ModalWin *modal);
 static void dismiss_popups(Capture *c);
 
 static int mouse_button(UINT msg, bool &pressed)
@@ -3022,64 +2387,32 @@ static int mouse_button(UINT msg, bool &pressed)
   return 0;
 }
 
-static bool editor_draw(SWELL_WaylandView *view, void *data, cairo_t *cr)
+static void forward_mouse_button(xcb_connection_t *connection, uint32_t &buttons,
+    int button, bool pressed, UINT msg, int wheel)
 {
-  Capture *c = capture_for_hwnd((HWND)data);
-  const bool refresh = c && c->pixmap_dirty;
-  if (refresh) update_pixmap(c);
-  if (!c || !c->pixmap.pixmap)
+  if (button)
   {
-    if (cr) return false;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDrawBuffer(GL_BACK);
-    glDisable(GL_SCISSOR_TEST);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT);
-    return glGetError() == GL_NO_ERROR;
+    fake_button(connection, button, pressed);
+    if (pressed) buttons |= 1u << button;
+    else buttons &= ~(1u << button);
   }
-  if (!cr)
-  {
-    RECT r;
-    swell_wayland_view_rect(view, &r);
-    if (c->gl.draw(c->pixmap, r.right - r.left, r.bottom - r.top, c->source_x, c->source_y)) return true;
-    c->pixmap_dirty = true;
-    return false;
-  }
-  cairo_surface_t *surface = read_pixels(c, c->pixmap, c->image, refresh);
-  if (!surface) return false;
-  const bool success = cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS;
-  if (success)
-  {
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_surface(cr, surface, -c->source_x, -c->source_y);
-    cairo_paint(cr);
-    if (c->pixmap.image_format == CAIRO_FORMAT_ARGB32)
-    {
-      cairo_set_operator(cr, CAIRO_OPERATOR_DEST_OVER);
-      cairo_set_source_rgb(cr, 0, 0, 0);
-      cairo_rectangle(cr, -c->source_x, -c->source_y, c->pixmap.width, c->pixmap.height);
-      cairo_fill(cr);
-    }
-  }
-  cairo_surface_destroy(surface);
-  return success;
+  else if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
+    send_scroll(connection, msg == WM_MOUSEHWHEEL ? wheel / 120 : 0, msg == WM_MOUSEWHEEL ? -wheel / 120 : 0);
+  xcb_flush(connection);
 }
 
-static void editor_reset_gl(SWELL_WaylandView *, void *data)
+bool swell_xwl_editor_input(HWND hwnd, SWELL_WaylandView *view)
 {
-  if (Capture *c = capture_for_hwnd((HWND)data))
-  {
-    c->gl.reset();
-    c->pixmap_dirty = true;
-  }
+  XWaylandBridge *bridge = g_bridges.Get(hwnd);
+  return bridge && bridge->direct && bridge->view == view;
 }
 
 static void set_editor_buttons(Capture *c, uint32_t buttons)
 {
   if ((buttons == 0) != (c->view_buttons == 0))
   {
-    const uint32_t mask = buttons ? XCB_EVENT_MASK_BUTTON_MOTION | XCB_EVENT_MASK_BUTTON_RELEASE : 0;
+    const uint32_t mask = buttons ? XCB_EVENT_MASK_BUTTON_MOTION | XCB_EVENT_MASK_BUTTON_RELEASE :
+        swell_xwl_editor_input(c->hwnd, c->view) ? XCB_EVENT_MASK_BUTTON_RELEASE : 0;
     xcb_change_window_attributes(c->connection, swell_xcb_screen(c->connection)->root, XCB_CW_EVENT_MASK, &mask);
   }
   c->view_buttons = buttons;
@@ -3101,11 +2434,7 @@ static bool editor_mouse(SWELL_WaylandView *view, void *data, UINT msg, int x, i
   if (c->monitor_pending) xw_bridge_update_monitor(c->hwnd);
   x += c->source_x;
   y += c->source_y;
-  if (msg == SWELL_WAYLAND_MOUSE_LEAVE)
-  {
-    leave_pointer(c, c->parent_win, state);
-    return true;
-  }
+  if (msg == SWELL_WAYLAND_MOUSE_LEAVE) return true;
   if (msg == WM_MOUSEMOVE && g_wm && g_wm->dnd_has_pending())
   {
     char path[8192];
@@ -3137,19 +2466,17 @@ static bool editor_mouse(SWELL_WaylandView *view, void *data, UINT msg, int x, i
       c->press_window = XCB_NONE;
     }
   }
-  if (!button || pressed) forward_motion(c, x, y, state);
+  const bool direct = swell_xwl_editor_input(c->hwnd, c->view);
+  if (!direct && (!button || pressed)) forward_motion(c, x, y, state);
   if (button)
   {
-    fake_button(c->connection, button, pressed);
+    if (!direct) fake_button(c->connection, button, pressed);
     set_editor_buttons(c, pressed ? c->view_buttons | (1u << button) : c->view_buttons & ~(1u << button));
     canvas_update_input(c);
   }
-  else if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
-  {
-    send_scroll(
-        c->connection, msg == WM_MOUSEHWHEEL ? wheel / 120 : 0, msg == WM_MOUSEWHEEL ? -wheel / 120 : 0);
-  }
-  xcb_flush(c->connection);
+  else if (!direct && (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL))
+    send_scroll(c->connection, msg == WM_MOUSEHWHEEL ? wheel / 120 : 0, msg == WM_MOUSEWHEEL ? -wheel / 120 : 0);
+  if (!direct || button) xcb_flush(c->connection);
   if (msg == SWELL_WAYLAND_MOUSE_ENTER) update_view_cursor(view);
   return true;
 }
@@ -3174,34 +2501,28 @@ static void editor_focus(SWELL_WaylandView *, void *data, bool active)
   if (active)
   {
     if (g_active_capture && g_active_capture != c &&
-        (g_active_capture->modals.GetSize() ||
+        (g_active_capture->modals.GetSize() || worker_has_window(g_active_capture) ||
             (capture_toplevel(g_active_capture) == capture_toplevel(c) && GetFocus() != c->hwnd)))
       return;
     set_active_capture(c);
-    raise_window(c->parent_win);
+    raise_window(c->frame_win);
     xcb_flush(wm_connection());
-    if (g_wm && !c->modals.GetSize() && !c->popups.GetSize())
-    {
-      const xcb_window_t focus = input_focus_in(c->connection, c->parent_win);
-      if (focus && focus != c->parent_win)
-      {
-        xcb_set_input_focus(
-            c->connection, XCB_INPUT_FOCUS_PARENT, g_wm->host_focus_window(), XCB_CURRENT_TIME);
-        xcb_flush(c->connection);
-      }
-    }
     xw_bridge_raise_modals();
   }
-  else if (g_active_capture == c && !c->modals.GetSize() && !c->popups.GetSize())
+  else if (g_active_capture == c && !c->modals.GetSize() && !c->popups.GetSize() &&
+      !worker_has_window(c))
+  {
     set_active_capture(NULL);
+  }
 }
 
 static const SWELL_WaylandViewCallbacks editor_callbacks = {
-    editor_draw, editor_mouse, editor_key, NULL, editor_focus, editor_reset_gl, NULL};
+    NULL, editor_mouse, editor_key, NULL, editor_focus, NULL};
 
 static void cleanup_capture(Capture *c)
 {
   if (!c) return;
+  forget_worker_editor(c);
   for (int button = 1; button < 32; ++button)
     if (c->view_buttons & (1u << button)) fake_button(c->connection, button, false);
   if (c->view_buttons)
@@ -3211,15 +2532,10 @@ static void cleanup_capture(Capture *c)
     swell_wayland_view_cancel_input(c->view);
   }
   if (g_active_capture == c) set_active_capture(NULL);
-  unregister_capture(c);
-  while (c->popups.GetSize()) canvas_remove_popup(c, c->popups.GetLast()->x11_win);
-  while (c->modals.GetSize()) modal_remove(c, c->modals.GetLast()->x11_win);
-  if (c->damage && wm_connection()) xcb_damage_destroy(wm_connection(), c->damage);
+  g_captures.Delete(c->parent_win);
+  while (c->popups.GetSize()) canvas_remove_popup(c, c->popups.GetLast());
+  while (c->modals.GetSize()) modal_remove(c, c->modals.GetLast());
   if (wm_connection()) xcb_flush(wm_connection());
-  swell_wayland_view_reset_gl(c->view);
-  c->gl.reset();
-  c->pixmap.reset();
-  c->image.reset();
   if (c->cairo_device)
   {
     if (c->connection != wm_connection()) cairo_device_finish(c->cairo_device);
@@ -3251,7 +2567,7 @@ static void popup_position(Capture *c, bool align_pointer = false)
   const int dy = c->monitor_bounds.y + c->native_y - r.top;
   if (align_pointer && (dx || dy))
   {
-    const xcb_window_t window = !c->modals.GetSize() ? c->parent_win : c->modals.GetLast()->x11_win;
+    const xcb_window_t window = !c->modals.GetSize() ? c->frame_win : c->modals.GetLast()->x11_win;
     const xcb_get_geometry_cookie_t geometry_request = xcb_get_geometry(connection, window);
     const xcb_query_pointer_cookie_t pointer_request = xcb_query_pointer(connection, window);
     xcb_get_geometry_reply_t *geometry = xcb_get_geometry_reply(connection, geometry_request, NULL);
@@ -3291,23 +2607,19 @@ static void popup_position(Capture *c, bool align_pointer = false)
   }
 }
 
-static void invalidate_popup(Capture *c, const Capture::PopupWin &p, const RECT *area = NULL)
+static void invalidate_popup(Capture *c, const Capture::PopupWin &p, const xcb_rectangle_t *area = NULL)
 {
   popup_position(c);
-  RECT r = area ? *area : RECT{-p.border, -p.border, p.w + p.border, p.h + p.border};
-  OffsetRect(&r, p.x + p.offset.x - c->canvas.left, p.y + p.offset.y - c->canvas.top);
-  swell_wayland_view_invalidate(c->popup_canvas, &r);
+  const int x = p.x + p.offset.x - c->canvas.left, y = p.y + p.offset.y - c->canvas.top;
+  if (area) invalidate_view(c->popup_canvas, x + area->x, y + area->y, area->width, area->height);
+  else invalidate_view(c->popup_canvas, x - p.border, y - p.border, p.w + 2 * p.border, p.h + 2 * p.border);
 }
 
-static bool canvas_draw(SWELL_WaylandView *, void *data, cairo_t *cr)
+static void canvas_draw(void *data, cairo_t *cr)
 {
   Capture *c = (Capture *)data;
-  if (!cr || !c || !c->connection) return false;
+  if (!c || !c->connection) return;
   popup_position(c);
-  cairo_set_source_rgba(cr, 0, 0, 0, 0);
-  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-  cairo_paint(cr);
-  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
   double x1, y1, x2, y2;
   cairo_clip_extents(cr, &x1, &y1, &x2, &y2);
   for (int popup_idx = 0; popup_idx < c->popups.GetSize(); ++popup_idx)
@@ -3319,7 +2631,8 @@ static bool canvas_draw(SWELL_WaylandView *, void *data, cairo_t *cr)
     const bool refresh = p.pixmap_dirty && (p.damage || p.pixmap.update(c->connection, p.x11_win));
     if (refresh) p.pixmap_dirty = false;
     if (!p.pixmap.pixmap) continue;
-    cairo_surface_t *surface = read_pixels(c, p.pixmap, p.image, refresh);
+    cairo_surface_t *surface = p.pixmap.read(c->cairo_device, refresh,
+        (int)floor(y1) - y + p.border, (int)ceil(y2) - y + p.border);
     if (!surface) continue;
     cairo_save(cr);
     cairo_rectangle(cr, x - p.border, y - p.border, p.w + 2 * p.border, p.h + 2 * p.border);
@@ -3335,7 +2648,6 @@ static bool canvas_draw(SWELL_WaylandView *, void *data, cairo_t *cr)
     cairo_restore(cr);
     cairo_surface_destroy(surface);
   }
-  return true;
 }
 
 static bool canvas_mouse(SWELL_WaylandView *, void *data, UINT msg, int x, int y, int wheel, unsigned state)
@@ -3360,21 +2672,8 @@ static bool canvas_mouse(SWELL_WaylandView *, void *data, UINT msg, int x, int y
   y -= offset.y;
   resume_pointer();
   fake_motion(c->connection, x - c->native_x, y - c->native_y, state);
-  if (button)
-  {
-    fake_button(c->connection, button, pressed);
-    if (pressed)
-      c->canvas_buttons |= 1u << button;
-    else
-      c->canvas_buttons &= ~(1u << button);
-    canvas_update_input(c);
-  }
-  else if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
-  {
-    send_scroll(
-        c->connection, msg == WM_MOUSEHWHEEL ? wheel / 120 : 0, msg == WM_MOUSEWHEEL ? -wheel / 120 : 0);
-  }
-  xcb_flush(c->connection);
+  forward_mouse_button(c->connection, c->canvas_buttons, button, pressed, msg, wheel);
+  if (button) canvas_update_input(c);
   update_canvas_cursor(c, msg == SWELL_WAYLAND_MOUSE_ENTER);
   return true;
 }
@@ -3389,13 +2688,19 @@ static bool capture_key(Capture *c, bool down, uint32_t code, uint32_t sym, unsi
   {
     if (sym == XKB_KEY_Escape && !g_wm->takes_focus_on_map(popup))
     {
-      if (down) dismiss_popups(c);
+      if (down)
+      {
+        swell_wayland_consume_key_release(code - 8);
+        dismiss_popups(c);
+      }
       return true;
     }
     target = popup;
   }
   if (!target || target == c->parent_win) target = c->gui_win ? c->gui_win : c->plugin_win;
   if (!target) return false;
+  if (down && !c->root_popup && c->worker_editor.gui)
+    swell_xwl_record_press(c->worker_editor.parent.editor, c->worker_editor.parent.seat, swell_wayland_input_serial());
   forward_key(c->connection, target, code, state, down);
   return true;
 }
@@ -3412,7 +2717,7 @@ static void canvas_close(SWELL_WaylandView *, void *data)
 }
 
 static const SWELL_WaylandViewCallbacks canvas_callbacks = {
-    canvas_draw, canvas_mouse, canvas_key, canvas_close, NULL, NULL, NULL};
+    canvas_draw, canvas_mouse, canvas_key, canvas_close, NULL, NULL};
 static cairo_rectangle_int_t capture_monitor(
     xcb_connection_t *connection, int width, int height, const char *name, xcb_atom_t *monitor_name)
 {
@@ -3499,18 +2804,13 @@ static void create_popup_canvas(Capture *c)
       swell_wayland_view_create(c->hwnd, parent, &c->canvas, SWELL_WAYLAND_POPUP, &canvas_callbacks, c);
 }
 
-static void canvas_remove_popup(Capture *c, xcb_window_t window)
+static void canvas_remove_popup(Capture *c, Capture::PopupWin *popup)
 {
-  if (!c) return;
-  for (int i = c->popups.GetSize() - 1; i >= 0; --i)
-  {
-    Capture::PopupWin *popup = c->popups.Get(i);
-    if (popup->x11_win != window) continue;
-    if (popup->pending_pixmap) xcb_free_pixmap(c->connection, popup->pending_pixmap);
-    if (popup->damage && wm_connection()) xcb_damage_destroy(wm_connection(), popup->damage);
-    c->popups.Delete(i, true);
-  }
-  if (c->root_popup == window) c->root_popup = XCB_NONE;
+  if (g_wm) g_wm->capture_popup(popup->x11_win, false);
+  if (popup->pending_pixmap) xcb_free_pixmap(c->connection, popup->pending_pixmap);
+  if (popup->damage && wm_connection()) xcb_damage_destroy(wm_connection(), popup->damage);
+  if (c->root_popup == popup->x11_win) c->root_popup = XCB_NONE;
+  c->popups.DeletePtr(popup, true);
   if (!c->popups.GetSize())
   {
     for (int button = 1; button < 32; ++button)
@@ -3528,12 +2828,12 @@ static void canvas_remove_popup(Capture *c, xcb_window_t window)
   }
 }
 
-static bool set_popup_size(Capture *c, Capture::PopupWin &p, int width, int height, int border)
+static bool set_popup_size(xcb_connection_t *connection, Capture::PopupWin &p, int width, int height, int border)
 {
   if (p.w == width && p.h == height && p.border == border) return false;
-  if (p.pending_pixmap) xcb_free_pixmap(c->connection, p.pending_pixmap);
+  if (p.pending_pixmap) xcb_free_pixmap(connection, p.pending_pixmap);
   p.pending_pixmap = XCB_NONE;
-  p.dirty_rect = {-border, -border, width + border, height + border};
+  p.need_pixmap = true;
   p.pixmap_dirty = !p.damage;
   p.w = width;
   p.h = height;
@@ -3550,16 +2850,7 @@ static void canvas_add_popup(Capture *c, xcb_window_t window, xcb_get_geometry_r
     return;
   x += c->native_x;
   y += c->native_y;
-  Capture::PopupWin *popup = NULL;
-  for (int popup_idx = 0; popup_idx < c->popups.GetSize(); ++popup_idx)
-  {
-    Capture::PopupWin &p = *c->popups.Get(popup_idx);
-    if (p.x11_win == window)
-    {
-      popup = &p;
-      break;
-    }
-  }
+  Capture::PopupWin *popup = find_xwindow(c->popups, window);
   if (popup && popup->pixmap.pixmap && popup->x == x && popup->y == y && popup->w == attr->width &&
       popup->h == attr->height && popup->border == attr->border_width)
   {
@@ -3569,6 +2860,7 @@ static void canvas_add_popup(Capture *c, xcb_window_t window, xcb_get_geometry_r
   }
   if (!popup)
   {
+    g_wm->capture_popup(window, true);
     popup = new Capture::PopupWin;
     c->popups.Add(popup);
     if (wm_connection() && g_damage_event_base >= 0) popup->damage = create_damage(window);
@@ -3578,11 +2870,11 @@ static void canvas_add_popup(Capture *c, xcb_window_t window, xcb_get_geometry_r
   popup->xembed = xembed;
   popup->x = x;
   popup->y = y;
-  set_popup_size(c, *popup, attr->width, attr->height, attr->border_width);
-  update_popup_shape(*popup);
+  set_popup_size(c->connection, *popup, attr->width, attr->height, attr->border_width);
+  update_popup_shape(c->connection, *popup);
   if (!popup->shape.GetSize())
   {
-    canvas_remove_popup(c, window);
+    canvas_remove_popup(c, popup);
     return;
   }
   if (!c->popup_canvas) create_popup_canvas(c);
@@ -3600,7 +2892,7 @@ static void canvas_add_popup(Capture *c, xcb_window_t window, xcb_get_geometry_r
   }
 }
 
-static void modal_request_close(Capture *c, xcb_window_t window)
+static void modal_request_close(xcb_connection_t *connection, xcb_window_t window)
 {
   xcb_client_message_event_t event = {};
   event.response_type = XCB_CLIENT_MESSAGE;
@@ -3609,30 +2901,31 @@ static void modal_request_close(Capture *c, xcb_window_t window)
   event.format = 32;
   event.data.data32[0] = g_wm->atoms().WM_DELETE_WINDOW;
   event.data.data32[1] = XCB_CURRENT_TIME;
-  xcb_send_event(c->connection, false, window, XCB_EVENT_MASK_NO_EVENT, (const char *)&event);
-  xcb_flush(c->connection);
+  xcb_send_event(connection, false, window, XCB_EVENT_MASK_NO_EVENT, (const char *)&event);
+  xcb_flush(connection);
 }
 
 static void modal_close(SWELL_WaylandView *, void *data)
 {
   Capture::ModalWin *m = (Capture::ModalWin *)data;
-  if (!has_input_popup(m->cap)) modal_request_close(m->cap, m->x11_win);
+  if (!has_input_popup(m->cap)) modal_request_close(m->cap->connection, m->x11_win);
 }
 
-static bool modal_draw(SWELL_WaylandView *, void *data, cairo_t *cr)
+static void modal_draw(void *data, cairo_t *cr)
 {
   Capture::ModalWin *m = (Capture::ModalWin *)data;
-  if (!cr || !m->cap->connection) return false;
+  if (!m->cap->connection) return;
   const bool refresh = m->pixmap_dirty;
   if (refresh && m->pixmap.update(m->cap->connection, m->x11_win)) m->pixmap_dirty = false;
-  if (!m->pixmap.pixmap) return false;
-  cairo_surface_t *surface = read_pixels(m->cap, m->pixmap, m->image, refresh);
-  if (!surface) return false;
+  if (!m->pixmap.pixmap) return;
+  double x1, y1, x2, y2;
+  cairo_clip_extents(cr, &x1, &y1, &x2, &y2);
+  cairo_surface_t *surface = m->pixmap.read(m->cap->cairo_device, refresh, (int)floor(y1), (int)ceil(y2));
+  if (!surface) return;
   cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
   cairo_set_source_surface(cr, surface, 0, 0);
   cairo_paint(cr);
   cairo_surface_destroy(surface);
-  return true;
 }
 
 static void modal_motion(Capture::ModalWin *m, int x, int y, unsigned state)
@@ -3649,30 +2942,13 @@ static bool modal_mouse(SWELL_WaylandView *view, void *data, UINT msg, int x, in
 {
   Capture::ModalWin *m = (Capture::ModalWin *)data;
   if (!m->cap->connection) return false;
-  if (msg == SWELL_WAYLAND_MOUSE_LEAVE)
-  {
-    leave_pointer(m->cap, m->x11_win, state);
-    return true;
-  }
+  if (msg == SWELL_WAYLAND_MOUSE_LEAVE) return true;
   bool pressed = false;
   const int button = mouse_button(msg, pressed);
   if (button && pressed) restore_input_focus(m->cap->connection, m->x11_win);
   modal_motion(m, x, y, state);
-  if (button)
-  {
-    fake_button(m->cap->connection, button, pressed);
-    if (pressed)
-      m->buttons |= 1u << button;
-    else
-      m->buttons &= ~(1u << button);
-    canvas_update_input(m->cap);
-  }
-  else if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
-  {
-    send_scroll(
-        m->cap->connection, msg == WM_MOUSEHWHEEL ? wheel / 120 : 0, msg == WM_MOUSEWHEEL ? -wheel / 120 : 0);
-  }
-  xcb_flush(m->cap->connection);
+  forward_mouse_button(m->cap->connection, m->buttons, button, pressed, msg, wheel);
+  if (button) canvas_update_input(m->cap);
   if (msg == SWELL_WAYLAND_MOUSE_ENTER) update_view_cursor(view);
   return true;
 }
@@ -3686,7 +2962,7 @@ static Capture::ModalWin *find_modal(xcb_window_t window)
   return NULL;
 }
 
-bool XWaylandWM::handle_modal_position(const xcb_configure_request_event_t *ev)
+bool XWaylandWM::handle_modal_position(const xcb_configure_request_event_t *ev) const
 {
   Capture::ModalWin *m = find_modal(ev->window);
   if (!m || !m->view || m->fullscreen) return false;
@@ -3719,6 +2995,13 @@ static void modal_focus(SWELL_WaylandView *, void *data, bool active)
   if (active) set_active_capture(((Capture::ModalWin *)data)->cap);
 }
 
+static void resize_x_window(xcb_connection_t *connection, xcb_window_t window, int width, int height)
+{
+  const uint32_t size[] = {(uint32_t)width, (uint32_t)height};
+  xcb_configure_window(connection, window, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, size);
+  xcb_flush(connection);
+}
+
 static void modal_resize(SWELL_WaylandView *, void *data, int width, int height)
 {
   Capture::ModalWin *m = (Capture::ModalWin *)data;
@@ -3732,23 +3015,19 @@ static void modal_resize(SWELL_WaylandView *, void *data, int width, int height)
       return;
     }
   }
-  const uint32_t size[] = {(uint32_t)width, (uint32_t)height};
-  xcb_configure_window(
-      m->cap->connection, m->x11_win, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, size);
-  xcb_flush(m->cap->connection);
+  resize_x_window(m->cap->connection, m->x11_win, width, height);
 }
 
 static const SWELL_WaylandViewCallbacks modal_callbacks = {
-    modal_draw, modal_mouse, modal_key, modal_close, modal_focus, NULL, modal_resize};
+    modal_draw, modal_mouse, modal_key, modal_close, modal_focus, modal_resize};
 
-static void modal_update_title(Capture::ModalWin &m)
+static void read_modal_title(xcb_connection_t *connection, xcb_window_t window, WDL_FastString &result)
 {
-  if (!m.view) return;
   const xcb_atom_t atoms[] = {g_wm->atoms()._NET_WM_NAME, XCB_ATOM_WM_NAME};
   for (xcb_atom_t atom : atoms)
   {
-    xcb_get_property_reply_t *reply = xcb_get_property_reply(m.cap->connection,
-        xcb_get_property(m.cap->connection, false, m.x11_win, atom, XCB_ATOM_ANY, 0, 1024), NULL);
+    xcb_get_property_reply_t *reply = xcb_get_property_reply(connection,
+        xcb_get_property(connection, false, window, atom, XCB_ATOM_ANY, 0, 1024), NULL);
     if (reply && reply->format == 8 && reply->type != XCB_ATOM_NONE)
     {
       const char *value = (const char *)xcb_get_property_value(reply);
@@ -3756,34 +3035,46 @@ static void modal_update_title(Capture::ModalWin &m)
       char *title = reply->type == XCB_ATOM_STRING
                         ? g_convert(value, length, "UTF-8", "ISO-8859-1", NULL, NULL, NULL)
                         : g_utf8_make_valid(value, length);
-      swell_wayland_view_set_title(m.view, title);
+      result.Set(title);
       g_free(title);
       free(reply);
       return;
     }
     free(reply);
   }
-  swell_wayland_view_set_title(m.view, "");
+}
+
+static void modal_update_title(Capture::ModalWin &m)
+{
+  if (!m.view) return;
+  WDL_FastString title;
+  read_modal_title(m.cap->connection, m.x11_win, title);
+  swell_wayland_view_set_title(m.view, title.Get());
+}
+
+static RECT modal_size_limits(xcb_connection_t *connection, xcb_window_t window)
+{
+  xcb_size_hints_t hints = {};
+  xcb_icccm_get_wm_normal_hints_reply(connection, xcb_icccm_get_wm_normal_hints(connection, window), &hints, NULL);
+  RECT limits = {};
+  if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE)
+  {
+    limits.left = max(0, hints.min_width);
+    limits.top = max(0, hints.min_height);
+  }
+  if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE)
+  {
+    limits.right = max(limits.left, hints.max_width);
+    limits.bottom = max(limits.top, hints.max_height);
+  }
+  return limits;
 }
 
 static void modal_update_size_limits(Capture::ModalWin &m)
 {
   if (!m.view || m.fullscreen) return;
-  xcb_size_hints_t hints = {};
-  xcb_icccm_get_wm_normal_hints_reply(
-      m.cap->connection, xcb_icccm_get_wm_normal_hints(m.cap->connection, m.x11_win), &hints, NULL);
-  int min_width = 0, min_height = 0, max_width = 0, max_height = 0;
-  if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE)
-  {
-    min_width = max(0, hints.min_width);
-    min_height = max(0, hints.min_height);
-  }
-  if (hints.flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE)
-  {
-    max_width = max(min_width, hints.max_width);
-    max_height = max(min_height, hints.max_height);
-  }
-  swell_wayland_view_set_size_limits(m.view, min_width, min_height, max_width, max_height);
+  const RECT r = modal_size_limits(m.cap->connection, m.x11_win);
+  swell_wayland_view_set_size_limits(m.view, r.left, r.top, r.right, r.bottom);
 }
 
 static void modal_create_view(Capture::ModalWin &m, int width, int height)
@@ -3796,7 +3087,13 @@ static void modal_create_view(Capture::ModalWin &m, int width, int height)
     if (m.fullscreen)
       swell_wayland_view_fullscreen(m.view);
     else
-      swell_wayland_view_set_decorated(m.view, g_wm->window_decorated(m.x11_win));
+    {
+      {
+        WDL_MutexLock lock(&main_modal_mutex);
+        if (main_modals.Find(m.x11_win) < 0) main_modals.Add(m.x11_win);
+      }
+      swell_wayland_view_set_decorated(m.view, g_wm->window_decorated(m.cap->connection, m.x11_win));
+    }
     modal_update_size_limits(m);
     modal_update_title(m);
     swell_wayland_view_show(m.view, true);
@@ -3806,11 +3103,7 @@ static void modal_create_view(Capture::ModalWin &m, int width, int height)
 
 static void create_modal(Capture *c, xcb_window_t window, int width, int height, bool fullscreen)
 {
-  for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
-  {
-    Capture::ModalWin &m = *c->modals.Get(modal_idx);
-    if (m.x11_win == window) return;
-  }
+  if (find_xwindow(c->modals, window)) return;
   Capture::ModalWin &m = *c->modals.Add(new Capture::ModalWin);
   m.cap = c;
   m.x11_win = window;
@@ -3819,23 +3112,21 @@ static void create_modal(Capture *c, xcb_window_t window, int width, int height,
   if (c->view || !c->hwnd) modal_create_view(m, width, height);
 }
 
-static void modal_remove(Capture *c, xcb_window_t window)
+static void modal_remove(Capture *c, Capture::ModalWin *modal)
 {
-  for (int i = 0; i < c->modals.GetSize(); ++i)
   {
-    Capture::ModalWin *modal = c->modals.Get(i);
-    if (modal->x11_win != window) continue;
-    for (int button = 1; button < 32; ++button)
-      if (modal->buttons & (1u << button)) fake_button(c->connection, button, false);
-    if (modal->buttons) xcb_flush(c->connection);
-    if (i == c->modals.GetSize() - 1)
-      while (c->popups.GetSize()) canvas_remove_popup(c, c->popups.GetLast()->x11_win);
-    if (modal->damage && wm_connection()) xcb_damage_destroy(wm_connection(), modal->damage);
-    if (modal->view == c->view) c->view = NULL;
-    if (modal->view) swell_wayland_view_destroy(modal->view);
-    c->modals.Delete(i, true);
-    break;
+    WDL_MutexLock lock(&main_modal_mutex);
+    main_modals.Delete(main_modals.Find(modal->x11_win));
   }
+  for (int button = 1; button < 32; ++button)
+    if (modal->buttons & (1u << button)) fake_button(c->connection, button, false);
+  if (modal->buttons) xcb_flush(c->connection);
+  if (modal == c->modals.GetLast())
+    while (c->popups.GetSize()) canvas_remove_popup(c, c->popups.GetLast());
+  if (modal->damage && wm_connection()) xcb_damage_destroy(wm_connection(), modal->damage);
+  if (modal->view == c->view) c->view = NULL;
+  if (modal->view) swell_wayland_view_destroy(modal->view);
+  c->modals.DeletePtr(modal, true);
 }
 
 static bool covers_monitor(xcb_connection_t *connection, int x, int y, int width, int height)
@@ -3855,27 +3146,1109 @@ static bool covers_monitor(xcb_connection_t *connection, int x, int y, int width
   return match;
 }
 
+struct MenuWorker
+{
+  wl_display *display;
+  enum Action { UPDATE, CLAIM, DISMISS, CLOSE };
+  struct Command
+  {
+    MenuEditor editor;
+    Action action;
+    xcb_window_t window;
+  };
+  GThread *thread = NULL;
+  guint watch = 0;
+  int sockets[2] = {-1, -1};
+  WDL_IntKeyedArray<MenuEditor> editors;
+  xcb_connection_t *connection = NULL;
+  wl_event_queue *queue = NULL;
+  wl_registry *registry = NULL;
+  wl_compositor *compositor = NULL;
+  wl_shm *shm = NULL;
+  xdg_wm_base *shell = NULL;
+  wp_viewporter *viewporter = NULL;
+  wl_seat *seat = NULL;
+  uint32_t seat_name = 0;
+  wl_region *empty_input = NULL;
+
+  struct ShellSurface
+  {
+    PopupParent anchor;
+    wp_viewport *viewport = NULL;
+    wl_shm *shm = NULL;
+    int width = 0, height = 0;
+    POINT buffer_size = {};
+    bool configured = false;
+
+    void commit()
+    {
+      if (!configured) wl_surface_commit(anchor.surface);
+      else
+      {
+        if (viewport) wp_viewport_set_destination(viewport, width, height);
+        swell_wayland_commit_blank(shm, anchor.surface, viewport ? 1 : width, viewport ? 1 : height, buffer_size);
+      }
+    }
+
+    static void configure(void *data, xdg_surface *xdg, uint32_t serial)
+    {
+      ShellSurface *s = (ShellSurface *)data;
+      xdg_surface_ack_configure(xdg, serial);
+      s->configured = true;
+      s->commit();
+    }
+
+    bool create(MenuWorker &worker)
+    {
+      shm = worker.shm;
+      anchor.surface = wl_compositor_create_surface(worker.compositor);
+      anchor.editor = anchor.surface;
+      if (anchor.surface) anchor.role = xdg_wm_base_get_xdg_surface(worker.shell, anchor.surface);
+      if (!anchor.role) return false;
+      static const xdg_surface_listener listener = {configure};
+      xdg_surface_add_listener(anchor.role, &listener, this);
+      if (worker.viewporter) viewport = wp_viewporter_get_viewport(worker.viewporter, anchor.surface);
+      wl_surface_set_input_region(anchor.surface, worker.empty_input);
+      return true;
+    }
+
+    void destroy()
+    {
+      if (anchor.toplevel) xdg_toplevel_destroy(anchor.toplevel);
+      if (viewport) wp_viewport_destroy(viewport);
+      if (anchor.role) xdg_surface_destroy(anchor.role);
+      swell_xwl_forget_press(anchor.surface);
+      if (anchor.surface) wl_surface_destroy(anchor.surface);
+      *this = {};
+    }
+  };
+  ShellSurface menu;
+  PopupParent menu_parent;
+  xdg_popup *popup = NULL;
+  uint32_t grab_serial = 0;
+  RECT menu_bounds = {};
+  POINT origin = {}, menu_pos = {};
+  void place_menu();
+  void attach_windows();
+  bool init_shell();
+  void dispatch_events();
+  bool show_menu(const PopupParent &, const RECT &);
+  void hide_menu();
+  static void global(void *, wl_registry *, uint32_t, const char *, uint32_t);
+  static void global_removed(void *, wl_registry *, uint32_t);
+  static void popup_configure(void *, xdg_popup *, int32_t, int32_t, int32_t, int32_t);
+  static void popup_done(void *, xdg_popup *);
+  static void repositioned(void *, xdg_popup *, uint32_t) {}
+
+  WDL_IntKeyedArray<uint32_t> surface_ids;
+  int shape_event = -1;
+  struct Window
+  {
+    MenuWorker &worker;
+    xcb_window_t x11_win, plugin, frame = XCB_NONE;
+    xcb_visualid_t visual;
+    xcb_render_picture_t source, dest;
+    xcb_damage_damage_t damage;
+    wl_subsurface *child = NULL;
+    ShellSurface *shell;
+    POINT position = {};
+    bool awaiting_host = false;
+    int x = 0, y = 0, width = 0, height = 0, border = 0;
+    bool input = false;
+    POINT offset = {};
+    bool visible = false;
+    RECT bounds() const { return {x, y, x + outer_width(), y + outer_height()}; }
+    bool is_menu() const { return visible && input; }
+    template <class Geometry> bool set_geometry(const Geometry &g)
+    {
+      const bool resized = width != g.width || height != g.height || border != g.border_width;
+      x = g.x;
+      y = g.y;
+      width = g.width;
+      height = g.height;
+      border = g.border_width;
+      return resized;
+    }
+    Window(MenuWorker &w, xcb_window_t window, xcb_window_t owner, xcb_visualid_t v, const xcb_get_geometry_reply_t &g)
+        : worker(w), x11_win(window), plugin(owner), visual(v), shell(&w.menu)
+    {
+      set_geometry(g);
+    }
+    ~Window();
+    void attach();
+    bool accepts_input() const;
+    bool create_toplevel(const PopupParent &);
+    void update_size();
+    void update_properties();
+    static void close(void *, xdg_toplevel *);
+    static void resize(void *, xdg_toplevel *, int32_t, int32_t, wl_array *);
+    int outer_width() const { return width + 2 * border; }
+    int outer_height() const { return height + 2 * border; }
+  };
+  WDL_PtrList_DeleteOnDestroy<Window> popups, toplevels;
+  Window *find(xcb_window_t window, wl_surface *surface = NULL)
+  {
+    if (surface && surface == menu.anchor.surface) return popups.Get(0);
+    for (Window *w : toplevels)
+      if (w->x11_win == window || (surface && w->shell->anchor.surface == surface)) return w;
+    return find_xwindow(popups, window);
+  }
+  Window *menu_dialog = NULL;
+  bool create_frame(Window &w);
+  bool configure_frame(Window &w, bool resized, bool shaped = false);
+  void copy_shape(Window &w, bool redraw = true);
+
+  explicit MenuWorker(wl_display *d) : display(d), connection(xcb_connect(XWaylandWM::display_name(), NULL)) {}
+  ~MenuWorker()
+  {
+    xcb_render_util_disconnect(connection);
+    xcb_disconnect(connection);
+  }
+  void destroy_shell();
+  void set_dialog_pending(Window *w, bool pending);
+  const MenuEditor *find_editor(xcb_window_t window, xcb_window_t owner, xcb_window_t host, Window *&dialog);
+  bool add(xcb_window_t w, xcb_window_t host);
+  void remove(Window *w);
+  void clear_popups();
+  void layout();
+  void event(xcb_generic_event_t *e);
+  int dispatch();
+  bool request(Action action, xcb_window_t window = XCB_NONE, const MenuEditor &editor = {});
+  static gpointer run(gpointer data);
+  void dismiss();
+  void close_windows(xcb_window_t plugin = XCB_NONE, bool remove_views = false);
+};
+
+void MenuWorker::global(void *p, wl_registry *reg, uint32_t id, const char *iface, uint32_t version)
+{
+  auto *s = (MenuWorker *)p;
+  if (!strcmp(iface, wl_compositor_interface.name) && version >= 4)
+    s->compositor = (wl_compositor *)wl_registry_bind(reg, id, &wl_compositor_interface, 4);
+  else if (!strcmp(iface, wl_shm_interface.name))
+    s->shm = (wl_shm *)wl_registry_bind(reg, id, &wl_shm_interface, 1);
+  else if (!s->seat && !strcmp(iface, wl_seat_interface.name) && version >= 3)
+  {
+    s->seat = (wl_seat *)wl_registry_bind(reg, id, &wl_seat_interface, wdl_min(version, 5u));
+    s->seat_name = id;
+  }
+  else if (!strcmp(iface, wp_viewporter_interface.name))
+    s->viewporter = (wp_viewporter *)wl_registry_bind(reg, id, &wp_viewporter_interface, 1);
+}
+void MenuWorker::global_removed(void *p, wl_registry *, uint32_t id)
+{
+  auto *s = (MenuWorker *)p;
+  if (s->seat && id == s->seat_name)
+  {
+    swell_wayland_release_seat(s->seat);
+    s->seat = NULL;
+    if (s->popup) s->dismiss();
+  }
+}
+
+bool MenuWorker::init_shell()
+{
+  queue = wl_display_create_queue(display);
+  if (!queue) return false;
+  wl_display *wrapper = (wl_display *)swell_wayland_queue_wrapper(display, queue);
+  if (!wrapper) return false;
+  shell = swell_xwl_menu_shell(queue);
+  registry = wl_display_get_registry(wrapper);
+  wl_proxy_wrapper_destroy(wrapper);
+  if (!registry) return false;
+  static const wl_registry_listener listener = {global, global_removed};
+  wl_registry_add_listener(registry, &listener, this);
+  if (wl_display_roundtrip_queue(display, queue) < 0 || !compositor || !shell || !shm || !seat) return false;
+  empty_input = wl_compositor_create_region(compositor);
+  return empty_input != NULL;
+}
+
+void MenuWorker::destroy_shell()
+{
+  if (empty_input) wl_region_destroy(empty_input);
+  if (seat) swell_wayland_release_seat(seat);
+  if (viewporter) wp_viewporter_destroy(viewporter);
+  if (shell) wl_proxy_wrapper_destroy(shell);
+  if (shm) wl_shm_destroy(shm);
+  if (compositor) wl_compositor_destroy(compositor);
+  if (registry) wl_registry_destroy(registry);
+  if (queue) wl_event_queue_destroy(queue);
+}
+
+void MenuWorker::dispatch_events()
+{
+  pollfd fds[] = {{}, {sockets[1], POLLIN, 0}, {xcb_get_file_descriptor(connection), POLLIN, 0}};
+  for (;;)
+  {
+    if (wl_display_dispatch_queue_pending(display, queue) < 0) return;
+    const int processed = dispatch();
+    if (processed < 0 || swell_wayland_poll(display, queue, fds, 3, popup || toplevels.GetSize(),
+            processed ? 0 : -1) < 0) return;
+  }
+}
+
+void MenuWorker::popup_configure(void *data, xdg_popup *, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+  auto *worker = (MenuWorker *)data;
+  worker->menu.width = width;
+  worker->menu.height = height;
+  worker->menu_pos = {x, y};
+  worker->place_menu();
+}
+
+void MenuWorker::popup_done(void *data, xdg_popup *)
+{
+  ((MenuWorker *)data)->dismiss();
+}
+
+bool MenuWorker::show_menu(const PopupParent &parent, const RECT &bounds)
+{
+  if (!parent.role || parent.scale <= 0 || bounds.left >= bounds.right || bounds.top >= bounds.bottom) return false;
+  if (popup && menu_parent.role == parent.role && menu_parent.x == parent.x && menu_parent.y == parent.y &&
+      menu_parent.scale == parent.scale && !memcmp(&menu_bounds, &bounds, sizeof(bounds))) return true;
+  if (!popup || menu_parent.role != parent.role || xdg_popup_get_version(popup) < 3)
+  {
+    const bool replacing = popup && menu_parent.role == parent.role && menu_parent.seat == parent.seat;
+    uint32_t serial = 0;
+    wl_surface *pressed = swell_xwl_last_press(parent.seat, &serial);
+    if (pressed == parent.editor || (replacing && pressed == menu.anchor.surface)) grab_serial = serial;
+    else if (!replacing) grab_serial = 0;
+    if (popup) hide_menu();
+  }
+  menu_bounds = bounds;
+  menu_parent = parent;
+  menu.anchor.scale = parent.scale;
+  xdg_positioner *pos = xdg_wm_base_create_positioner(shell);
+  if (!pos) return false;
+  xdg_positioner_set_size(pos, wdl_max(1, ceil_scale(bounds.right - bounds.left, parent.scale)),
+      wdl_max(1, ceil_scale(bounds.bottom - bounds.top, parent.scale)));
+  xdg_positioner_set_anchor_rect(pos, parent.x, parent.y, 1, 1);
+  xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+  xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+  xdg_positioner_set_offset(pos, floor_scale(bounds.left, parent.scale), floor_scale(bounds.top, parent.scale));
+  xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
+      XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X |
+      XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
+  menu.configured = false;
+  if (popup)
+    xdg_popup_reposition(popup, pos, 0);
+  else if (menu.create(*this))
+  {
+    popup = xdg_surface_get_popup(menu.anchor.role, parent.role, pos);
+    if (popup)
+    {
+      static const xdg_popup_listener listener = {popup_configure, popup_done, repositioned};
+      xdg_popup_add_listener(popup, &listener, this);
+      const bool grab = grab_serial && seat && parent.seat == seat_name;
+      if (grab) xdg_popup_grab(popup, seat, grab_serial);
+      swell_wayland_set_menu_input_parent(display, parent.surface, grab);
+    }
+  }
+  xdg_positioner_destroy(pos);
+  if (!popup) hide_menu();
+  return popup != NULL;
+}
+
+void MenuWorker::hide_menu()
+{
+  for (Window *p : popups) swell_xwl_detach(p->child);
+  if (popup)
+  {
+    swell_wayland_set_menu_input_parent(display, NULL, false);
+    xdg_popup_destroy(popup);
+    popup = NULL;
+  }
+  menu.destroy();
+}
+
+void MenuWorker::copy_shape(Window &w, bool redraw)
+{
+  xcb_connection_t *c = connection;
+  const xcb_rectangle_t rect = {0, 0, (uint16_t)w.outer_width(), (uint16_t)w.outer_height()};
+  xcb_shape_rectangles(c, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_INPUT, XCB_CLIP_ORDERING_UNSORTED,
+      w.frame, 0, 0, 1, &rect);
+  xcb_shape_combine(c, XCB_SHAPE_SO_INTERSECT, XCB_SHAPE_SK_INPUT, XCB_SHAPE_SK_BOUNDING,
+      w.frame, w.border, w.border, w.x11_win);
+  xcb_shape_combine(c, XCB_SHAPE_SO_INTERSECT, XCB_SHAPE_SK_INPUT, XCB_SHAPE_SK_INPUT,
+      w.frame, w.border, w.border, w.x11_win);
+  if (!redraw) return;
+  const xcb_xfixes_region_t bounds = xcb_generate_id(c);
+  xcb_xfixes_create_region_from_window(c, bounds, w.x11_win, XCB_SHAPE_SK_BOUNDING);
+  xcb_xfixes_set_picture_clip_region(c, w.dest, bounds, w.border, w.border);
+  xcb_xfixes_destroy_region(c, bounds);
+  xcb_clear_area(c, false, w.frame, 0, 0, 0, 0);
+  xcb_render_composite(c, XCB_RENDER_PICT_OP_SRC, w.source, XCB_NONE, w.dest, -w.border,
+      -w.border, 0, 0, 0, 0, rect.width, rect.height);
+}
+
+bool MenuWorker::create_frame(Window &w)
+{
+  xcb_connection_t *c = connection;
+  const auto *formats = xcb_render_util_query_formats(c);
+  auto *source = formats ? xcb_render_util_find_visual_format(formats, w.visual) : NULL;
+  auto *argb = formats ? xcb_render_util_find_standard_format(formats, XCB_PICT_STANDARD_ARGB_32) : NULL;
+  if (!source || !argb) return false;
+  xcb_visualid_t visual = 0;
+  const auto *screen = xcb_render_query_pict_formats_screens_iterator(formats).data;
+  for (auto d = xcb_render_pictscreen_depths_iterator(screen); d.rem && !visual; xcb_render_pictdepth_next(&d))
+    for (auto v = xcb_render_pictdepth_visuals_iterator(d.data); v.rem; xcb_render_pictvisual_next(&v))
+      if (v.data->format == argb->id)
+      {
+        visual = v.data->visual;
+        break;
+      }
+  if (!visual) return false;
+  w.frame = xcb_generate_id(c);
+  w.source = xcb_generate_id(c);
+  w.dest = xcb_generate_id(c);
+  w.damage = xcb_generate_id(c);
+  const auto colormap = xcb_generate_id(c);
+  const xcb_window_t root = swell_xcb_screen(c)->root;
+  xcb_create_colormap(c, XCB_COLORMAP_ALLOC_NONE, colormap, root, visual);
+  const uint32_t values[] = {0, 0, 1, colormap};
+  xcb_create_window(c, 32, w.frame, root, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
+      visual, XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_COLORMAP, values);
+  xcb_free_colormap(c, colormap);
+  const uint32_t subwindows = XCB_SUBWINDOW_MODE_INCLUDE_INFERIORS;
+  xcb_render_create_picture(c, w.source, w.x11_win, source->format, XCB_RENDER_CP_SUBWINDOW_MODE, &subwindows);
+  xcb_render_create_picture(c, w.dest, w.frame, argb->id, 0, NULL);
+  xcb_damage_create(c, w.damage, w.x11_win, XCB_DAMAGE_REPORT_LEVEL_BOUNDING_BOX);
+  return true;
+}
+
+bool MenuWorker::configure_frame(Window &w, bool resized, bool shaped)
+{
+  const int scale = editors.GetPtr(w.plugin)->parent.scale;
+  const int step = scale / std::gcd(scale, SWELL_WAYLAND_SCALE_ONE);
+  const int width = w.outer_width(), height = w.outer_height();
+  const bool first = !w.frame;
+  if (first)
+  {
+    if (!(width % step) && !(height % step) && !shaped && !w.border && swell_wayland_xwayland_buffer_scale() == 1)
+      return true;
+    if (!create_frame(w)) return false;
+    swell_xwl_detach(w.child);
+  }
+  const uint32_t bounds[] = {(uint32_t)w.x, (uint32_t)w.y, (uint32_t)((width + step - 1) / step * step),
+      (uint32_t)((height + step - 1) / step * step), w.x11_win, XCB_STACK_MODE_BELOW};
+  xcb_configure_window(connection, w.frame, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y |
+      XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT | XCB_CONFIG_WINDOW_SIBLING |
+      XCB_CONFIG_WINDOW_STACK_MODE, bounds);
+  if (first) xcb_map_window(connection, w.frame);
+  if (first || resized) copy_shape(w);
+  return true;
+}
+
+bool MenuWorker::Window::accepts_input() const
+{
+  auto *region = xcb_shape_get_rectangles_reply(worker.connection,
+      xcb_shape_get_rectangles(worker.connection, frame ? frame : x11_win, XCB_SHAPE_SK_INPUT), NULL);
+  if (!region) return false;
+  const xcb_rectangle_t *rects = xcb_shape_get_rectangles_rectangles(region);
+  const int count = xcb_shape_get_rectangles_rectangles_length(region);
+  bool accepts = false;
+  for (int i = 0; i < count && !accepts; ++i)
+    accepts = rects[i].width && rects[i].height && rects[i].x < outer_width() && rects[i].y < outer_height() &&
+        rects[i].x + rects[i].width > 0 && rects[i].y + rects[i].height > 0;
+  free(region);
+  return accepts;
+}
+
+void MenuWorker::Window::attach()
+{
+  if (child) return;
+  const uint32_t id = worker.surface_ids.Get(frame ? frame : x11_win);
+  if (!id) return;
+  child = swell_xwl_attach(id, shell->anchor.surface, position.x, position.y, shell->anchor.scale, 0,
+      worker.sockets[0], shell == &worker.menu ? worker.menu_parent.surface : NULL);
+  if (child) swell_xcb_raise(worker.connection, x11_win);
+}
+
+MenuWorker::Window::~Window()
+{
+  swell_xwl_detach(child);
+  if (shell != &worker.menu)
+  {
+    shell->destroy();
+    delete shell;
+  }
+  if (!frame) return;
+  xcb_connection_t *c = worker.connection;
+  xcb_damage_destroy(c, damage);
+  xcb_render_free_picture(c, dest);
+  xcb_render_free_picture(c, source);
+  xcb_destroy_window(c, frame);
+}
+
+void MenuWorker::set_dialog_pending(Window *dialog, bool pending)
+{
+  if (dialog->awaiting_host == pending) return;
+  dialog->awaiting_host = pending;
+  for (Window *other : toplevels)
+    if (other != dialog && other->awaiting_host) return;
+  swell_wayland_block_host_input(display, pending);
+}
+
+const MenuEditor *MenuWorker::find_editor(xcb_window_t window, xcb_window_t owner, xcb_window_t host, Window *&dialog)
+{
+  wl_surface *pressed = owner ? NULL : swell_xwl_last_press(seat_name);
+  if (Window *w = find(owner, pressed))
+  {
+    const MenuEditor *e = editors.GetPtr(w->plugin);
+    if (same_x_client(connection, window, e->gui))
+    {
+      dialog = w->shell == &menu ? menu_dialog : w;
+      return e;
+    }
+  }
+
+  const MenuEditor *only = NULL, *active = NULL;
+  const xcb_window_t focus = host ? host : g_wm->active_window();
+  int matches = 0;
+  for (const auto &kv : editors)
+  {
+    const MenuEditor &e = kv.val;
+    if (!same_x_client(connection, window, e.gui)) continue;
+    if (e.plugin == owner || e.gui == owner || (pressed && e.parent.editor == pressed))
+      return &e;
+    if (owner) continue;
+    if (focus == e.plugin || focus == e.gui) active = &e;
+    only = &e;
+    ++matches;
+  }
+  const MenuEditor *editor = matches == 1 ? only : active;
+  dialog = NULL;
+  if (editor)
+    for (int i = toplevels.GetSize() - 1; i >= 0; --i)
+      if (toplevels.Get(i)->plugin == editor->plugin)
+      {
+        dialog = toplevels.Get(i);
+        break;
+      }
+  return editor;
+}
+
+bool MenuWorker::add(xcb_window_t w, xcb_window_t host)
+{
+  if (Window *known = find(w))
+  {
+    if (host) set_dialog_pending(known, false);
+    return true;
+  }
+  xcb_connection_t *conn = connection;
+  bool local = false;
+  for (const auto &kv : editors)
+    if (same_x_client(conn, w, kv.val.gui))
+    {
+      local = true;
+      break;
+    }
+  if (!local) return false;
+  const auto transient = xcb_icccm_get_wm_transient_for(conn, w);
+  auto *attr = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, w), NULL);
+  xcb_window_t owner = XCB_NONE;
+  xcb_icccm_get_wm_transient_for_reply(conn, transient, &owner, NULL);
+  const bool mapped = attr && attr->_class == XCB_WINDOW_CLASS_INPUT_OUTPUT &&
+      attr->map_state == XCB_MAP_STATE_VIEWABLE;
+  const bool override_redirect = attr && attr->override_redirect;
+  const xcb_visualid_t visual = attr ? attr->visual : 0;
+  free(attr);
+  if (!mapped) return false;
+  Window *owner_dialog = NULL;
+  if (owner == swell_xcb_screen(conn)->root) owner = XCB_NONE;
+  const MenuEditor *e = find_editor(w, owner, host, owner_dialog);
+  if (!e) return false;
+  const MenuEditor &editor = *e;
+  const xcb_atom_t type = g_wm->window_type_atom(conn, w);
+  const WMAtoms &atoms = g_wm->atoms();
+  const bool tooltip = g_atomic_int_get(editor.dialogs) && type == atoms._NET_WM_WINDOW_TYPE_TOOLTIP;
+  if (override_redirect)
+  {
+    const bool combo = type == atoms._NET_WM_WINDOW_TYPE_COMBO && g_wm->xembed_mapped(conn, w) != 1;
+    if ((!tooltip && !combo && !atoms.is_menu(type)) ||
+        (popups.GetSize() && popups.Get(0)->plugin != editor.plugin)) return false;
+  }
+  else
+  {
+    if ((type != atoms._NET_WM_WINDOW_TYPE_NORMAL && type != atoms._NET_WM_WINDOW_TYPE_DIALOG) ||
+        w == editor.gui || w == editor.plugin) return false;
+    WMWindowState state;
+    g_wm->read_wm_protocols(conn, w, state);
+    if (!state.can_close || g_wm->window_decorated(conn, w)) return false;
+  }
+  xcb_shape_select_input(conn, w, true);
+  const auto shape = xcb_shape_query_extents(conn, w);
+  auto *r = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, w), NULL);
+  auto *extents = xcb_shape_query_extents_reply(conn, shape, NULL);
+  const bool shaped = extents && extents->bounding_shaped;
+  free(extents);
+  if (!r) return false;
+  Window *p = new Window(*this, w, editor.plugin, visual, *r);
+  free(r);
+  const PopupParent &parent = owner && owner_dialog ? owner_dialog->shell->anchor : editor.parent;
+  bool ready = (override_redirect || p->create_toplevel(parent)) && configure_frame(*p, true, shaped);
+  if (ready && override_redirect)
+  {
+    p->input = p->accepts_input();
+    ready = !tooltip || p->input;
+  }
+  if (!ready || !(override_redirect ? popups : toplevels).Add(p))
+  {
+    delete p;
+    return false;
+  }
+  if (!override_redirect)
+  {
+    set_dialog_pending(p, !host);
+    g_atomic_int_inc(editor.dialogs);
+    g_atomic_int_set(&dialog_count, toplevels.GetSize());
+    p->attach();
+    const uint32_t property = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    xcb_change_window_attributes(conn, w, XCB_CW_EVENT_MASK, &property);
+    xcb_set_input_focus(conn, XCB_INPUT_FOCUS_PARENT, w, XCB_CURRENT_TIME);
+    return true;
+  }
+  if (popups.GetSize() == 1) menu_dialog = owner_dialog;
+  layout();
+  return popups.GetSize() != 0;
+}
+
+void MenuWorker::clear_popups()
+{
+  popups.Empty(true);
+  hide_menu();
+  menu_dialog = NULL;
+  g_atomic_int_set(&menu_owner, 0);
+}
+
+void MenuWorker::remove(Window *w)
+{
+  if (w->shell != &menu)
+  {
+    if (w == menu_dialog) clear_popups();
+    set_dialog_pending(w, false);
+    g_atomic_int_dec_and_test(editors.GetPtr(w->plugin)->dialogs);
+    toplevels.DeletePtr(w, true);
+    g_atomic_int_set(&dialog_count, toplevels.GetSize());
+  }
+  else
+  {
+    popups.DeletePtr(w, true);
+    if (popups.GetSize()) layout();
+    else clear_popups();
+  }
+}
+
+void MenuWorker::Window::update_size()
+{
+  const int scale = shell->anchor.scale;
+  if (swell_wayland_pixels(shell->width, scale) != outer_width())
+    shell->width = wdl_max(1, min_logical_size(outer_width(), scale));
+  if (swell_wayland_pixels(shell->height, scale) != outer_height())
+    shell->height = wdl_max(1, min_logical_size(outer_height(), scale));
+}
+
+bool MenuWorker::Window::create_toplevel(const PopupParent &parent)
+{
+  shell = new ShellSurface;
+  PopupParent &anchor = shell->anchor;
+  anchor.app_id = parent.app_id;
+  anchor.scale = parent.scale;
+  if (!shell->create(worker) ||
+      !(anchor.toplevel = xdg_surface_get_toplevel(anchor.role))) return false;
+  static const xdg_toplevel_listener listener = {resize, close};
+  xdg_toplevel_add_listener(anchor.toplevel, &listener, this);
+  if (anchor.app_id) xdg_toplevel_set_app_id(anchor.toplevel, anchor.app_id);
+  xdg_toplevel_set_parent(anchor.toplevel, parent.toplevel);
+  update_size();
+  update_properties();
+  return true;
+}
+
+void MenuWorker::Window::update_properties()
+{
+  xdg_toplevel *toplevel = shell->anchor.toplevel;
+  const int scale = shell->anchor.scale;
+  const RECT limits = modal_size_limits(worker.connection, x11_win);
+  xdg_toplevel_set_min_size(toplevel,
+      min_logical_size(limits.left + 2 * border, scale), min_logical_size(limits.top + 2 * border, scale));
+  xdg_toplevel_set_max_size(toplevel, limits.right ? min_logical_size(limits.right + 2 * border, scale) : 0,
+      limits.bottom ? min_logical_size(limits.bottom + 2 * border, scale) : 0);
+  WDL_FastString title;
+  read_modal_title(worker.connection, x11_win, title);
+  xdg_toplevel_set_title(toplevel, title.Get());
+  shell->commit();
+}
+
+void MenuWorker::Window::close(void *data, xdg_toplevel *)
+{
+  auto *m = (Window *)data;
+  modal_request_close(m->worker.connection, m->x11_win);
+}
+
+void MenuWorker::Window::resize(void *data, xdg_toplevel *, int32_t w, int32_t h, wl_array *)
+{
+  auto *m = (Window *)data;
+  if (w <= 0 || h <= 0 || (w == m->shell->width && h == m->shell->height)) return;
+  const int scale = m->shell->anchor.scale;
+  const int width = swell_wayland_pixels(w, scale), height = swell_wayland_pixels(h, scale);
+  if (width <= 0 || height <= 0 || width > max_window_size_pixels || height > max_window_size_pixels) return;
+  m->shell->width = w;
+  m->shell->height = h;
+  const int cx = wdl_max(1, width - 2 * m->border), cy = wdl_max(1, height - 2 * m->border);
+  if (cx != m->width || cy != m->height) resize_x_window(m->worker.connection, m->x11_win, cx, cy);
+}
+
+void MenuWorker::place_menu()
+{
+  const int scale = menu_parent.scale;
+  const int left = origin.x + swell_wayland_pixels(menu_pos.x - menu_parent.x, scale);
+  const int top = origin.y + swell_wayland_pixels(menu_pos.y - menu_parent.y, scale);
+  const RECT canvas = {left, top, left + swell_wayland_pixels(menu.width, scale),
+      top + swell_wayland_pixels(menu.height, scale)};
+  for (int shadows = 0; shadows <= 1; ++shadows)
+    for (int i = 0; i < popups.GetSize(); ++i)
+    {
+      auto *p = popups.Get(i);
+      if (p->visible && (!p->input) == shadows) p->offset = popup_offset(popups, canvas, i, shadows);
+    }
+  for (Window *p : popups)
+  {
+    if (!p->visible) continue;
+    const POINT pos = {floor_scale(p->x + p->offset.x - left, scale),
+        floor_scale(p->y + p->offset.y - top, scale)};
+    if (p->child && (p->position.x != pos.x || p->position.y != pos.y))
+      wl_subsurface_set_position(p->child, pos.x, pos.y);
+    p->position = pos;
+    p->attach();
+  }
+}
+
+void MenuWorker::attach_windows()
+{
+  for (Window *w : toplevels) w->attach();
+  if (menu.configured)
+    for (Window *w : popups)
+      if (w->visible) w->attach();
+}
+
+void MenuWorker::layout()
+{
+  if (!popups.GetSize()) return;
+  const MenuEditor &editor = *editors.GetPtr(popups.Get(0)->plugin);
+  if (menu_dialog) menu_dialog->shell->anchor.seat = seat_name;
+  const PopupParent &parent = menu_dialog ? menu_dialog->shell->anchor : editor.parent;
+  xcb_screen_t *screen = swell_xcb_screen(connection);
+  const auto outputs = xcb_randr_get_monitors(connection, screen->root, true);
+  const bool translated = swell_xcb_translate(connection, menu_dialog ? menu_dialog->x11_win : editor.plugin,
+      screen->root, menu_dialog ? 0 : editor.source_x, menu_dialog ? 0 : editor.source_y, &origin.x, &origin.y);
+  auto *monitors = xcb_randr_get_monitors_reply(connection, outputs, NULL);
+  RECT bounds = {};
+  Window *first = NULL;
+  for (Window *p : popups)
+  {
+    const RECT r = p->bounds();
+    RECT monitor = {0, 0, screen->width_in_pixels, screen->height_in_pixels}, overlap;
+    p->visible = (!monitors || !monitors->nMonitors) && IntersectRect(&overlap, &monitor, &r);
+    if (monitors)
+      for (auto it = xcb_randr_get_monitors_monitors_iterator(monitors); it.rem; xcb_randr_monitor_info_next(&it))
+      {
+        monitor = {it.data->x, it.data->y, it.data->x + it.data->width, it.data->y + it.data->height};
+        if ((p->visible = !!IntersectRect(&overlap, &monitor, &r))) break;
+      }
+    if (!p->visible)
+    {
+      swell_xwl_detach(p->child);
+      continue;
+    }
+    UnionRect(&bounds, &bounds, &r);
+    if (!first && p->input) first = p;
+  }
+  free(monitors);
+  if (!translated) return;
+  if (first)
+  {
+    const RECT r = first->bounds();
+    const int dx = wdl_max(r.left - bounds.left, bounds.right - r.right);
+    bounds.left = r.left - dx;
+    bounds.right = r.right + dx;
+  }
+  OffsetRect(&bounds, -origin.x, -origin.y);
+  g_atomic_int_set(&menu_owner, first ? (gint)editor.plugin : 0);
+  if (bounds.right <= bounds.left || bounds.bottom <= bounds.top)
+  {
+    if (popup) hide_menu();
+    return;
+  }
+  if (!show_menu(parent, bounds))
+  {
+    clear_popups();
+    return;
+  }
+  if (menu.configured) place_menu();
+  wl_surface_commit(menu.anchor.surface);
+}
+
+void MenuWorker::event(xcb_generic_event_t *e)
+{
+  if (g_wm->handle_root_event(connection, e)) return;
+  const int type = e->response_type & 0x7f;
+  if (type == g_damage_event_base + XCB_DAMAGE_NOTIFY)
+  {
+    const auto *damage = (xcb_damage_notify_event_t *)e;
+    Window *f = find(damage->drawable);
+    if (f && f->frame && f->damage == damage->damage)
+    {
+      xcb_damage_subtract(connection, f->damage, XCB_NONE, XCB_NONE);
+      const auto &r = damage->area;
+      xcb_render_composite(connection, XCB_RENDER_PICT_OP_SRC, f->source, XCB_NONE, f->dest,
+          r.x, r.y, 0, 0, r.x + f->border, r.y + f->border, r.width, r.height);
+    }
+  }
+  else if (type == XCB_MAP_NOTIFY)
+  {
+    const auto *map = (xcb_map_notify_event_t *)e;
+    add(map->window, XCB_NONE);
+  }
+  else if (type == XCB_UNMAP_NOTIFY || type == XCB_DESTROY_NOTIFY)
+  {
+    const auto w = type == XCB_UNMAP_NOTIFY ? ((xcb_unmap_notify_event_t *)e)->window :
+        ((xcb_destroy_notify_event_t *)e)->window;
+    surface_ids.Delete(w);
+    if (Window *p = find(w)) remove(p);
+  }
+  else if (type == XCB_CONFIGURE_NOTIFY)
+  {
+    const auto *r = (xcb_configure_notify_event_t *)e;
+    Window *w = find(r->window);
+    if (!w) return;
+    const bool border_changed = w->border != r->border_width;
+    const bool resized = w->set_geometry(*r);
+    configure_frame(*w, resized);
+    if (w->shell == &menu)
+    {
+      if (resized) w->input = w->accepts_input();
+      layout();
+    }
+    else if (resized)
+    {
+      w->update_size();
+      if (border_changed) w->update_properties();
+      else w->shell->commit();
+    }
+  }
+  else if (type == XCB_CLIENT_MESSAGE)
+  {
+    auto *msg = (xcb_client_message_event_t *)e;
+    if (msg->type == g_wm->atoms().surface_id)
+    {
+      const uint32_t id = msg->data.data32[0];
+      surface_ids.Insert(msg->window, id);
+      xcb_send_event(connection, false, g_wm->host_focus_window(), XCB_EVENT_MASK_NO_EVENT,
+          (const char *)msg);
+      attach_windows();
+    }
+  }
+  else if (type == XCB_PROPERTY_NOTIFY)
+  {
+    auto *property = (xcb_property_notify_event_t *)e;
+    if (property->atom == g_wm->atoms()._NET_WM_NAME || property->atom == XCB_ATOM_WM_NAME ||
+        property->atom == XCB_ATOM_WM_NORMAL_HINTS)
+    {
+      if (Window *w = find_xwindow(toplevels, property->window)) w->update_properties();
+    }
+  }
+  else if (type == shape_event)
+  {
+    const auto *ev = (xcb_shape_notify_event_t *)e;
+    Window *window = find(ev->affected_window);
+    if (!window) return;
+    if (window->frame) copy_shape(*window, ev->shape_kind != XCB_SHAPE_SK_INPUT);
+    else if (ev->shape_kind == XCB_SHAPE_SK_BOUNDING && ev->shaped)
+      configure_frame(*window, false, true);
+    if (window->shell == &menu)
+    {
+      window->input = window->accepts_input();
+      layout();
+    }
+  }
+}
+
+static xcb_keycode_t escape_keycode(xcb_connection_t *connection)
+{
+  xcb_key_symbols_t *symbols = xcb_key_symbols_alloc(connection);
+  xcb_keycode_t *codes = symbols ? xcb_key_symbols_get_keycode(symbols, XKB_KEY_Escape) : NULL;
+  const xcb_keycode_t key = codes ? *codes : 0;
+  free(codes);
+  if (symbols) xcb_key_symbols_free(symbols);
+  return key;
+}
+
+void MenuWorker::dismiss()
+{
+  if (!popups.GetSize()) return;
+  const xcb_window_t focus = input_focus(connection);
+  xcb_window_t window = focus, restore = XCB_NONE;
+  bool dialog = false;
+  for (int depth = 0; window > XCB_INPUT_FOCUS_POINTER_ROOT && depth < 64; ++depth)
+  {
+    if (menu_dialog && window == menu_dialog->x11_win)
+    {
+      dialog = true;
+      break;
+    }
+    if (window == popups.Get(0)->plugin || find_xwindow(popups, window))
+    {
+      restore = menu_dialog ? menu_dialog->x11_win : g_wm->host_focus_window();
+      break;
+    }
+    window = window_parent(connection, window);
+  }
+  const xcb_keycode_t key = escape_keycode(connection);
+  for (int i = dialog ? 0 : popups.GetSize() - 1; key && i >= 0; --i)
+  {
+    const xcb_window_t target = dialog ? focus : popups.Get(i)->x11_win;
+    forward_key(connection, target, key, 0, true);
+    forward_key(connection, target, key, 0, false);
+  }
+  if (restore) xcb_set_input_focus(connection, XCB_INPUT_FOCUS_PARENT, restore, XCB_CURRENT_TIME);
+}
+
+void MenuWorker::close_windows(xcb_window_t plugin, bool remove_views)
+{
+  if (popups.GetSize() && (!plugin || popups.Get(0)->plugin == plugin))
+  {
+    dismiss();
+    if (remove_views) clear_popups();
+  }
+  for (int i = toplevels.GetSize() - 1; i >= 0; --i)
+  {
+    Window *w = toplevels.Get(i);
+    if (plugin && w->plugin != plugin) continue;
+    modal_request_close(connection, w->x11_win);
+    if (remove_views) remove(w);
+  }
+}
+
+int MenuWorker::dispatch()
+{
+  Command cmd;
+  ssize_t n;
+  do n = recv(sockets[1], &cmd, sizeof(cmd), MSG_DONTWAIT); while (n < 0 && errno == EINTR);
+  bool processed = n == sizeof(cmd);
+  if (processed)
+  {
+    bool claimed = true;
+    switch (cmd.action)
+    {
+      case UPDATE:
+      {
+        const MenuEditor *old = editors.GetPtr(cmd.window);
+        if (old && (old->gui != cmd.editor.gui || old->parent.role != cmd.editor.parent.role))
+          close_windows(cmd.window, true);
+        if (cmd.editor.gui) editors.Insert(cmd.window, cmd.editor);
+        else editors.Delete(cmd.window);
+        if (popups.GetSize() && popups.Get(0)->plugin == cmd.window) layout();
+        break;
+      }
+      case CLAIM: claimed = add(cmd.window, cmd.editor.plugin); break;
+      case CLOSE: close_windows(cmd.window); break;
+      case DISMISS: dismiss(); break;
+    }
+    do n = send(sockets[1], &claimed, sizeof(claimed), MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
+    if (n != sizeof(claimed)) return -1;
+  }
+  else if (n == sizeof(uint32_t))
+  {
+    attach_windows();
+    processed = true;
+  }
+  else if (n >= 0 || errno != EAGAIN) return -1;
+  for (int i = 0; i < 64; ++i)
+  {
+    xcb_generic_event_t *e = xcb_poll_for_event(connection);
+    if (!e) break;
+    processed = true;
+    event(e);
+    free(e);
+  }
+  xcb_flush(connection);
+  return xcb_connection_has_error(connection) ? -1 : (int)processed;
+}
+
+gpointer MenuWorker::run(gpointer data)
+{
+  auto *self = (MenuWorker *)data;
+  xcb_connection_t *conn = self->connection;
+  if (!xcb_connection_has_error(conn))
+  {
+    const auto *shape = xcb_get_extension_data(conn, &xcb_shape_id);
+    xcb_discard_reply(conn, xcb_damage_query_version(conn, 1, 1).sequence);
+    xcb_discard_reply(conn, xcb_xfixes_query_version(conn, 2, 0).sequence);
+    const auto xkb_req = xcb_xkb_use_extension(conn, 1, 0);
+    free(xcb_xkb_use_extension_reply(conn, xkb_req, NULL));
+    if (shape && shape->present)
+    {
+      self->shape_event = shape->first_event + XCB_SHAPE_NOTIFY;
+      const uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT;
+      xcb_generic_error_t *error = xcb_request_check(conn,
+          xcb_change_window_attributes_checked(conn, swell_xcb_screen(conn)->root, XCB_CW_EVENT_MASK, &mask));
+      if (!error)
+      {
+        if (self->init_shell()) self->dispatch_events();
+        self->close_windows(XCB_NONE, true);
+        self->destroy_shell();
+        const uint32_t none = 0;
+        xcb_change_window_attributes(conn, swell_xcb_screen(conn)->root, XCB_CW_EVENT_MASK, &none);
+        swell_xcb_sync(conn);
+        while (xcb_generic_event_t *e = xcb_poll_for_queued_event(conn))
+        {
+          g_wm->handle_root_event(conn, e);
+          free(e);
+        }
+        xcb_flush(conn);
+      }
+      free(error);
+    }
+  }
+  shutdown(self->sockets[1], SHUT_RDWR);
+  close(self->sockets[1]);
+  return NULL;
+}
+
+bool MenuWorker::request(Action action, xcb_window_t window, const MenuEditor &editor)
+{
+  swell_wayland_cancel_read();
+  const Command cmd = {editor, action, window};
+  ssize_t n;
+  do n = send(sockets[0], &cmd, sizeof(cmd), MSG_NOSIGNAL); while (n < 0 && errno == EINTR);
+  if (n != sizeof(cmd)) return false;
+  bool claimed;
+  do n = recv(sockets[0], &claimed, sizeof(claimed), 0); while (n < 0 && errno == EINTR);
+  return n == sizeof(claimed) && claimed;
+}
+
+static MenuWorker *s_menu_worker;
+static pid_t s_worker_owner;
+
+void XWaylandWM::capture_popup(xcb_window_t window, bool capture)
+{
+  xcb_connection_t *c = s_menu_worker ? s_menu_worker->connection : connection_;
+  if (capture)
+  {
+    const uint32_t zero = 0;
+    xcb_change_property(c, XCB_PROP_MODE_REPLACE, window, atoms_.allow_commits,
+        XCB_ATOM_CARDINAL, 32, 1, &zero);
+    if (g_damage_event_base >= 0)
+    {
+      const xcb_xfixes_region_t bounds = xcb_generate_id(c);
+      xcb_xfixes_create_region_from_window(c, bounds, window, XCB_SHAPE_SK_BOUNDING);
+      xcb_damage_add(c, window, bounds);
+      xcb_xfixes_destroy_region(c, bounds);
+    }
+    if (c != connection_) swell_xcb_sync(c);
+  }
+  else xcb_delete_property(c, window, atoms_.allow_commits);
+  xcb_flush(c);
+}
+
+static void stop_worker()
+{
+  if (!s_menu_worker || s_worker_owner != getpid()) return;
+  g_source_remove(s_menu_worker->watch);
+  swell_wayland_cancel_read();
+  shutdown(s_menu_worker->sockets[0], SHUT_RDWR);
+  g_thread_join(s_menu_worker->thread);
+  close(s_menu_worker->sockets[0]);
+  delete s_menu_worker;
+  s_menu_worker = NULL;
+  g_wm->redirect_root(true);
+  xcb_flush(wm_connection());
+}
+
+static gboolean worker_exited(gint, GIOCondition, gpointer)
+{
+  stop_worker();
+  return G_SOURCE_REMOVE;
+}
+
+static void update_worker_editor(Capture *c)
+{
+  PopupParent parent;
+  if (!c || !c->local_client || !c->view) return;
+  wl_display *display = swell_wayland_popup_parent(c->view, parent);
+  if (!display || !parent.role)
+  {
+    forget_worker_editor(c);
+    return;
+  }
+  const xcb_window_t gui = c->gui_win, plugin = c->plugin_win;
+  const int source_x = c->source_x, source_y = c->source_y;
+  if (!s_menu_worker)
+  {
+    if (s_worker_owner) return;
+    s_worker_owner = getpid();
+    auto *worker = new MenuWorker(display);
+    g_wm->redirect_root(false);
+    swell_xcb_sync(wm_connection());
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, worker->sockets) < 0 ||
+        !(worker->thread = g_thread_try_new("xwayland-menu", MenuWorker::run, worker, NULL)))
+    {
+      if (worker->sockets[0] >= 0) close(worker->sockets[0]);
+      if (worker->sockets[1] >= 0) close(worker->sockets[1]);
+      delete worker;
+      g_wm->redirect_root(true);
+      xcb_flush(wm_connection());
+      return;
+    }
+    s_menu_worker = worker;
+    worker->watch = g_unix_fd_add(worker->sockets[0], (GIOCondition)(G_IO_HUP | G_IO_ERR), worker_exited, NULL);
+    atexit(stop_worker);
+  }
+  auto *w = s_menu_worker;
+  MenuEditor &e = c->worker_editor;
+  if (e.gui != gui || e.plugin != plugin || e.source_x != source_x || e.source_y != source_y ||
+      e.parent.role != parent.role || e.parent.seat != parent.seat ||
+      e.parent.toplevel != parent.toplevel ||
+      e.parent.x != parent.x || e.parent.y != parent.y || e.parent.scale != parent.scale ||
+      e.parent.surface != parent.surface || e.parent.editor != parent.editor)
+  {
+    e.parent = parent;
+    e.gui = gui;
+    e.plugin = plugin;
+    e.source_x = source_x;
+    e.source_y = source_y;
+    e.dialogs = &c->worker_dialogs;
+    if (!w->request(MenuWorker::UPDATE, plugin, e)) stop_worker();
+  }
+}
+
+static void forget_worker_editor(Capture *c)
+{
+  if (!c->worker_editor.plugin) return;
+  if (s_menu_worker && !s_menu_worker->request(MenuWorker::UPDATE, c->worker_editor.plugin)) stop_worker();
+  c->worker_editor = {};
+}
+
+static bool worker_claim_window(xcb_window_t window, Capture *c)
+{
+  return s_menu_worker && c->worker_editor.gui && same_x_client(c->connection, window, c->gui_win) &&
+      s_menu_worker->request(MenuWorker::CLAIM, window, c->worker_editor);
+}
+
 static void handle_new_window(
     xcb_window_t win, Capture *state, xcb_get_geometry_reply_t *attr, bool override_redirect)
 {
   if (!state || !state->connection || !win) return;
   auto bridge = g_bridges.Get(state->hwnd);
   if (bridge != NULL && bridge->external_gl) return;
+  if (worker_claim_window(win, state)) return;
 
-  for (int popup_idx = 0; popup_idx < state->popups.GetSize(); ++popup_idx)
+  if (const auto *p = find_xwindow(state->popups, win))
   {
-    Capture::PopupWin &p = *state->popups.Get(popup_idx);
-    if (p.x11_win == win)
-    {
-      canvas_add_popup(state, win, attr, p.xembed);
-      return;
-    }
+    canvas_add_popup(state, win, attr, p->xembed);
+    return;
   }
-  for (int modal_idx = 0; modal_idx < state->modals.GetSize(); ++modal_idx)
-  {
-    Capture::ModalWin &m = *state->modals.Get(modal_idx);
-    if (m.x11_win == win) return;
-  }
+  if (find_xwindow(state->modals, win)) return;
 
   const XWaylandWM::WindowType type = g_wm->window_type(win, override_redirect);
   if (type == XWaylandWM::DRAG_ICON)
@@ -3897,17 +4270,29 @@ static void handle_new_window(
   }
 }
 
-static void place_container(XWaylandBridge *bridge, int width, int height, bool update_monitor = false)
+static void place_container(XWaylandBridge *bridge, int width, int height, const RECT &clip,
+    bool update_monitor = false)
 {
-  xcb_atom_t monitor = update_monitor ? XCB_NONE : bridge->monitor;
-  const cairo_rectangle_int_t bounds = capture_monitor(bridge->connection, bridge->view, &monitor);
-  if (update_monitor && monitor == bridge->monitor &&
-      !memcmp(&bounds, &bridge->monitor_bounds, sizeof(bounds))) return;
-  bridge->monitor = monitor;
-  bridge->monitor_bounds = bounds;
-  swell_xcb_move_resize(wm_connection(), bridge->parent, bounds.x + wdl_max((bounds.width - width) / 2, 0),
-      bounds.y + wdl_max((bounds.height - height) / 2, 0), width, height);
-  xcb_flush(wm_connection());
+  xcb_connection_t *connection = wm_connection();
+  int x, y;
+  if (!bridge->cap || !bridge->cap->popup_canvas ||
+      !swell_xcb_translate(connection, bridge->parent, swell_xcb_screen(connection)->root, 0, 0, &x, &y))
+  {
+    xcb_atom_t monitor = update_monitor ? XCB_NONE : bridge->monitor;
+    const cairo_rectangle_int_t bounds = capture_monitor(bridge->connection, bridge->view, &monitor);
+    if (update_monitor && monitor == bridge->monitor &&
+        !memcmp(&bounds, &bridge->monitor_bounds, sizeof(bounds))) return;
+    bridge->monitor = monitor;
+    bridge->monitor_bounds = bounds;
+    x = bounds.x + wdl_max((bounds.width - width) / 2, 0);
+    y = bounds.y + wdl_max((bounds.height - height) / 2, 0);
+  }
+  swell_xcb_move_resize(connection, bridge->parent, -clip.left, -clip.top, width, height);
+  const int step = swell_wayland_xwayland_buffer_scale();
+  const int w = wdl_max(1, clip.right - clip.left), h = wdl_max(1, clip.bottom - clip.top);
+  swell_xcb_move_resize(connection, bridge->frame, x + clip.left, y + clip.top,
+      ((w + step - 1) / step) * step, ((h + step - 1) / step) * step);
+  xcb_flush(connection);
 }
 
 void xw_bridge_update_monitor(HWND hwnd)
@@ -3917,17 +4302,26 @@ void xw_bridge_update_monitor(HWND hwnd)
   Capture *c = bridge->cap;
   if (c)
   {
-    c->monitor_pending = c->popups.GetSize() || c->modals.GetSize() || capture_buttons(c);
+    c->monitor_pending = c->popups.GetSize() || c->modals.GetSize() || worker_has_window(c) || capture_buttons(c);
     if (c->monitor_pending) return;
   }
   const RECT &r = bridge->last_size_pos;
-  place_container(bridge, wdl_max(r.right - r.left, 1), wdl_max(r.bottom - r.top, 1), true);
+  place_container(bridge, wdl_max(r.right - r.left, 1), wdl_max(r.bottom - r.top, 1), bridge->clip, true);
+}
+
+static void attach_direct_editor(XWaylandBridge *b)
+{
+  if (b->direct || !b->surface_id) return;
+  int scale;
+  wl_surface *parent = swell_wayland_view_surface(b->view, &scale);
+  if (parent) b->direct = swell_xwl_attach(b->surface_id, parent, 0, 0, scale, b->frame);
 }
 
 static bool try_create_plugin(HWND hwnd)
 {
   XWaylandBridge *bridge = g_bridges.Get(hwnd);
   if (!bridge || bridge->native || bridge->external_gl) return true;
+  attach_direct_editor(bridge);
   if (!bridge->placed)
   {
     xw_size(hwnd);
@@ -3938,21 +4332,17 @@ static bool try_create_plugin(HWND hwnd)
     const xcb_window_t plugin = first_child(bridge->connection, bridge->parent);
     if (plugin)
     {
-      Capture *c = setup_capture(bridge->connection, bridge->parent, plugin, hwnd);
+      Capture *c = setup_capture(bridge, plugin, hwnd);
       if (!c) return false;
       c->view = bridge->view;
-      c->source_x = bridge->source_x;
-      c->source_y = bridge->source_y;
+      c->source_x = bridge->clip.left;
+      c->source_y = bridge->clip.top;
       bridge->cap = c;
       update_gui_window(c);
-      if (c->view)
-      {
-        swell_wayland_view_reset_gl(c->view);
-        swell_wayland_view_invalidate(c->view);
-      }
+      update_worker_editor(c);
     }
   }
-  if (bridge->placed && bridge->cap) KillTimer(hwnd, 1);
+  if (bridge->placed && bridge->cap && bridge->direct) KillTimer(hwnd, 1);
   return true;
 }
 
@@ -3984,17 +4374,7 @@ static Capture *find_window_owner(xcb_window_t window, bool &known_owner)
     for (const auto &kv : g_captures)
     {
       Capture *c = kv.val;
-      if (kv.key != c->parent_win) continue;
-      for (int popup_idx = 0; popup_idx < c->popups.GetSize(); ++popup_idx)
-      {
-        const Capture::PopupWin &p = *c->popups.Get(popup_idx);
-        if (p.x11_win == window) return c;
-      }
-      for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
-      {
-        const Capture::ModalWin &m = *c->modals.Get(modal_idx);
-        if (m.x11_win == window) return c;
-      }
+      if (find_xwindow(c->popups, window) || find_xwindow(c->modals, window)) return c;
     }
     const auto transient = xcb_icccm_get_wm_transient_for(connection, window);
     if (window == owner && !known_owner)
@@ -4012,10 +4392,7 @@ static Capture *find_window_owner(xcb_window_t window, bool &known_owner)
       window = owner;
       continue;
     }
-    xcb_query_tree_reply_t *tree =
-        xcb_query_tree_reply(connection, xcb_query_tree(connection, window), NULL);
-    window = tree ? tree->parent : XCB_NONE;
-    free(tree);
+    window = window_parent(connection, window);
   }
   return NULL;
 }
@@ -4023,9 +4400,11 @@ static Capture *find_window_owner(xcb_window_t window, bool &known_owner)
 static void on_popup_mapped(xcb_window_t w)
 {
   const xcb_setup_t *setup = xcb_get_setup(wm_connection());
-  if ((w & ~setup->resource_id_mask) == setup->resource_id_base) return;
+  const uint32_t client = w & ~setup->resource_id_mask;
+  const xcb_setup_t *worker = s_menu_worker ? xcb_get_setup(s_menu_worker->connection) : NULL;
+  if (client == setup->resource_id_base || (worker && client == worker->resource_id_base)) return;
   for (const auto &kv : g_bridges)
-    if (kv.val->parent == w) return;
+    if (kv.val->frame == w || kv.val->parent == w) return;
   xcb_get_window_attributes_cookie_t attributes_request = xcb_get_window_attributes(wm_connection(), w);
   xcb_get_geometry_cookie_t geometry_request = xcb_get_geometry(wm_connection(), w);
   xcb_query_tree_cookie_t tree_request = xcb_query_tree(wm_connection(), w);
@@ -4056,19 +4435,34 @@ static void on_popup_mapped(xcb_window_t w)
 
   if (known_owner) return;
 
+  Capture *active = g_active_capture;
+  if (!active)
+    for (const auto &kv : g_captures)
+    {
+      Capture *c = kv.val;
+      PopupParent parent;
+      if (c->hwnd && c->view &&
+          swell_wayland_popup_parent(c->view, parent) &&
+          swell_xwl_last_press(parent.seat) == parent.editor)
+      {
+        active = c;
+        break;
+      }
+    }
+
   const bool toplevel = !override_redirect && g_wm->can_close(w) &&
       g_wm->window_type(w, false) == XWaylandWM::NORMAL;
-  if (g_active_capture && (g_active_capture->hwnd || !toplevel) &&
-      g_wm->owns_window(w, g_active_capture->gui_win))
+  if (active && (active->hwnd || !toplevel) &&
+      g_wm->owns_window(w, active->gui_win))
   {
-    handle_new_window(w, g_active_capture, &attr, override_redirect);
+    handle_new_window(w, active, &attr, override_redirect);
     return;
   }
 
   for (auto &kv : g_captures)
   {
     Capture *cand = kv.val;
-    if (kv.key != cand->parent_win || (!cand->hwnd && toplevel) || cand == g_active_capture) continue;
+    if ((!cand->hwnd && toplevel) || cand == active) continue;
     if (g_wm->owns_window(w, cand->gui_win))
     {
       handle_new_window(w, cand, &attr, override_redirect);
@@ -4076,13 +4470,13 @@ static void on_popup_mapped(xcb_window_t w)
     }
   }
 
-  if (g_active_capture && g_active_capture->hwnd && g_wm->owns_window(w, g_active_capture->gui_win, true))
-    handle_new_window(w, g_active_capture, &attr, override_redirect);
+  if (active && active->hwnd && g_wm->owns_window(w, active->gui_win, true))
+    handle_new_window(w, active, &attr, override_redirect);
   else if (toplevel && !window_shape_empty(wm_connection(), w))
   {
     Capture *c = new Capture;
     c->connection = wm_connection();
-    c->parent_win = c->gui_win = w;
+    c->frame_win = c->parent_win = c->gui_win = w;
     g_captures.Insert(w, c);
     create_modal(c, w, attr.width, attr.height, false);
     c->view = c->modals.Get(0)->view;
@@ -4092,33 +4486,18 @@ static void on_popup_mapped(xcb_window_t w)
 
 static void on_popup_unmapped(xcb_window_t w)
 {
-  Capture *standalone = find_capture(w);
-  if (standalone && !standalone->hwnd)
-  {
-    cleanup_capture(standalone);
-    return;
-  }
   for (auto &kv : g_captures)
   {
     Capture *c = kv.val;
-    if (!c || kv.key != c->parent_win) continue;
-    for (int popup_idx = 0; popup_idx < c->popups.GetSize(); ++popup_idx)
+    if (auto *p = find_xwindow(c->popups, w))
     {
-      const Capture::PopupWin &popup = *c->popups.Get(popup_idx);
-      if (popup.x11_win == w)
-      {
-        canvas_remove_popup(c, w);
-        return;
-      }
+      canvas_remove_popup(c, p);
+      return;
     }
-    for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
+    if (auto *m = find_xwindow(c->modals, w))
     {
-      const Capture::ModalWin &modal = *c->modals.Get(modal_idx);
-      if (modal.x11_win == w)
-      {
-        modal_remove(c, w);
-        return;
-      }
+      modal_remove(c, m);
+      return;
     }
   }
 }
@@ -4134,12 +4513,12 @@ static bool update_fullscreen(Capture *c, xcb_window_t window, int width, int he
   {
     if (was_fullscreen)
     {
-      modal_remove(c, window);
+      modal_remove(c, find_xwindow(c->modals, window));
       canvas_add_popup(c, window, attr, true);
     }
     else
     {
-      canvas_remove_popup(c, window);
+      canvas_remove_popup(c, find_xwindow(c->popups, window));
       create_modal(c, window, width, height, true);
     }
   }
@@ -4150,8 +4529,6 @@ static bool update_fullscreen(Capture *c, xcb_window_t window, int width, int he
 static void name_popup_pixmap(Capture *c, Capture::PopupWin &p)
 {
   if (p.pending_pixmap) return;
-  p.pending_rect = p.dirty_rect;
-  p.dirty_rect = {};
   p.pending_pixmap = name_window_pixmap(c->connection, p.x11_win);
   xcb_client_message_event_t event = {};
   event.response_type = XCB_CLIENT_MESSAGE;
@@ -4167,23 +4544,16 @@ static void name_popup_pixmap(Capture *c, Capture::PopupWin &p)
 static void popup_pixmap_named(const xcb_client_message_event_t *event)
 {
   if (event->format != 32) return;
-  Capture *c = find_capture(event->data.data32[0]);
-  if (!c || c->parent_win != event->data.data32[0]) return;
-  for (int i = 0; i < c->popups.GetSize(); ++i)
+  Capture *c = g_captures.Get(event->data.data32[0]);
+  Capture::PopupWin *p = c ? find_xwindow(c->popups, event->window) : NULL;
+  if (!p || !p->pending_pixmap || p->pending_pixmap != event->data.data32[1]) return;
+  if (p->pixmap.update(c->connection, p->x11_win, p->pending_pixmap, &p->pending_geometry))
   {
-    Capture::PopupWin &p = *c->popups.Get(i);
-    if (p.x11_win != event->window || !p.pending_pixmap || p.pending_pixmap != event->data.data32[1]) continue;
-    const bool more_damage = p.dirty_rect.right > p.dirty_rect.left;
-    if (p.pixmap.update(c->connection, p.x11_win, p.pending_pixmap, &p.pending_geometry))
-    {
-      p.pixmap_dirty = true;
-      invalidate_popup(c, p, &p.pending_rect);
-    }
-    else UnionRect(&p.dirty_rect, &p.dirty_rect, &p.pending_rect);
-    p.pending_pixmap = XCB_NONE;
-    if (more_damage) name_popup_pixmap(c, p);
-    return;
+    p->need_pixmap = false;
+    p->pixmap_dirty = true;
+    invalidate_popup(c, *p);
   }
+  p->pending_pixmap = XCB_NONE;
 }
 
 static void on_window_configured(const xcb_configure_notify_event_t *event)
@@ -4193,45 +4563,40 @@ static void on_window_configured(const xcb_configure_notify_event_t *event)
   for (const auto &kv : g_captures)
   {
     Capture *c = kv.val;
-    if (kv.key != c->parent_win) continue;
-    for (int popup_idx = 0; popup_idx < c->popups.GetSize(); ++popup_idx)
+    if (auto *p = find_xwindow(c->popups, window))
     {
-      Capture::PopupWin &p = *c->popups.Get(popup_idx);
-      if (p.x11_win != window) continue;
-      if (p.xembed && update_fullscreen(c, window, width, height, false)) return;
+      if (p->xembed && update_fullscreen(c, window, width, height, false)) return;
       int x, y;
       if (!swell_xcb_translate(c->connection, window, swell_xcb_screen(c->connection)->root, 0, 0, &x, &y))
         return;
       refresh_native_offset(c);
-      invalidate_popup(c, p);
-      p.x = x + c->native_x;
-      p.y = y + c->native_y;
-      if (set_popup_size(c, p, width, height, event->border_width)) update_popup_shape(p);
+      invalidate_popup(c, *p);
+      p->x = x + c->native_x;
+      p->y = y + c->native_y;
+      if (set_popup_size(c->connection, *p, width, height, event->border_width)) update_popup_shape(c->connection, *p);
       canvas_update_input(c);
-      invalidate_popup(c, p);
+      invalidate_popup(c, *p);
       return;
     }
-    for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
+    if (auto *m = find_xwindow(c->modals, window))
     {
-      Capture::ModalWin &m = *c->modals.Get(modal_idx);
-      if (m.x11_win != window) continue;
       RECT r = {};
-      if (m.view) swell_wayland_view_rect(m.view, &r);
-      const bool resized = !m.view || r.right - r.left != width || r.bottom - r.top != height;
-      if (m.view && m.fullscreen && resized && update_fullscreen(c, window, width, height, true)) return;
-      if (resized || m.pixmap.width != width || m.pixmap.height != height)
+      if (m->view) swell_wayland_view_rect(m->view, &r);
+      const bool resized = !m->view || r.right - r.left != width || r.bottom - r.top != height;
+      if (m->view && m->fullscreen && resized && update_fullscreen(c, window, width, height, true)) return;
+      if (resized || m->pixmap.width != width || m->pixmap.height != height)
       {
-        m.pixmap_dirty = true;
+        m->pixmap_dirty = true;
         r.right = r.left + width;
         r.bottom = r.top + height;
-        if (m.view)
+        if (m->view)
         {
-          if (resized && !m.fullscreen)
+          if (resized && !m->fullscreen)
           {
-            swell_wayland_view_move(m.view, &r);
+            swell_wayland_view_move(m->view, &r);
             canvas_update_input(c);
           }
-          swell_wayland_view_invalidate(m.view);
+          swell_wayland_view_invalidate(m->view);
         }
       }
       return;
@@ -4241,48 +4606,29 @@ static void on_window_configured(const xcb_configure_notify_event_t *event)
 
 static void handle_damage_notify(xcb_damage_notify_event_t *event)
 {
-  Capture *editor = find_capture(event->drawable);
-  if (editor && editor->hwnd && editor->damage == event->damage)
-  {
-    xcb_damage_subtract(editor->connection, event->damage, XCB_NONE, XCB_NONE);
-    editor->pixmap_dirty = true;
-    if (editor->view)
-    {
-      if (editor->pixmap.width != event->geometry.width || editor->pixmap.height != event->geometry.height)
-        swell_wayland_view_invalidate(editor->view);
-      else
-        invalidate_view(editor->view, event->area.x - editor->source_x, event->area.y - editor->source_y, event->area.width,
-            event->area.height);
-    }
-    return;
-  }
   for (const auto &kv : g_captures)
   {
     Capture *c = kv.val;
-    if (kv.key != c->parent_win) continue;
-    for (int popup_idx = 0; popup_idx < c->popups.GetSize(); ++popup_idx)
+    auto *p = find_xwindow(c->popups, event->drawable);
+    if (p && p->damage == event->damage)
     {
-      Capture::PopupWin &p = *c->popups.Get(popup_idx);
-      if (p.x11_win == event->drawable && p.damage == event->damage)
+      xcb_damage_subtract(c->connection, event->damage, XCB_NONE, XCB_NONE);
+      if (p->need_pixmap)
+        name_popup_pixmap(c, *p);
+      else
       {
-        xcb_damage_subtract(c->connection, event->damage, XCB_NONE, XCB_NONE);
-        const xcb_rectangle_t &a = event->area;
-        const RECT r = {a.x, a.y, a.x + a.width, a.y + a.height};
-        UnionRect(&p.dirty_rect, &p.dirty_rect, &r);
-        name_popup_pixmap(c, p);
-        return;
+        p->pixmap_dirty = true;
+        invalidate_popup(c, *p, &event->area);
       }
+      return;
     }
-    for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
+    auto *m = find_xwindow(c->modals, event->drawable);
+    if (m && m->damage == event->damage)
     {
-      Capture::ModalWin &m = *c->modals.Get(modal_idx);
-      if (m.x11_win == event->drawable && m.damage == event->damage)
-      {
-        xcb_damage_subtract(c->connection, event->damage, XCB_NONE, XCB_NONE);
-        m.pixmap_dirty = true;
-        invalidate_view(m.view, event->area.x, event->area.y, event->area.width, event->area.height);
-        return;
-      }
+      xcb_damage_subtract(c->connection, event->damage, XCB_NONE, XCB_NONE);
+      m->pixmap_dirty = true;
+      invalidate_view(m->view, event->area.x, event->area.y, event->area.width, event->area.height);
+      return;
     }
   }
 }
@@ -4320,6 +4666,7 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
     Capture *c = find_capture(container);
     if (!c || !c->plugin_win || button->event != button->root ||
         (type == XCB_BUTTON_RELEASE && (button->detail < 1 || button->detail > 3))) return;
+    if (!c->view_buttons && g_active_capture != c) return;
     if (!c->press_window)
     {
       for (xcb_window_t child = c->plugin_win; child;
@@ -4365,7 +4712,6 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
     for (const auto &item : g_captures)
     {
       Capture *c = item.val;
-      if (item.key != c->parent_win) continue;
       update_canvas_cursor(c, true);
       for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
       {
@@ -4389,15 +4735,12 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
     for (auto &kv : g_captures)
     {
       Capture *c = kv.val;
-      if (kv.key != c->parent_win) continue;
-      for (int popup_idx = 0; popup_idx < c->popups.GetSize(); ++popup_idx)
+      if (auto *p = find_xwindow(c->popups, shape->affected_window))
       {
-        Capture::PopupWin &p = *c->popups.Get(popup_idx);
-        if (p.x11_win != shape->affected_window) continue;
-        update_popup_shape(p);
-        if (!p.shape.GetSize())
+        update_popup_shape(c->connection, *p);
+        if (!p->shape.GetSize())
         {
-          canvas_remove_popup(c, p.x11_win);
+          canvas_remove_popup(c, p);
           return;
         }
         if (!c->popup_canvas)
@@ -4406,7 +4749,7 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
           if (c->popup_canvas) swell_wayland_view_show(c->popup_canvas, true);
         }
         canvas_update_input(c);
-        if (shape->shape_kind == XCB_SHAPE_SK_BOUNDING) invalidate_popup(c, p);
+        if (shape->shape_kind == XCB_SHAPE_SK_BOUNDING) invalidate_popup(c, *p);
         return;
       }
     }
@@ -4429,7 +4772,7 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
       Capture::ModalWin *m = find_modal(property->window);
       if (!m) return;
       if (property->atom == g_wm->atoms().motif_hints)
-        swell_wayland_view_set_decorated(m->view, g_wm->window_decorated(m->x11_win));
+        swell_wayland_view_set_decorated(m->view, g_wm->window_decorated(m->cap->connection, m->x11_win));
       else if (property->atom == XCB_ATOM_WM_NORMAL_HINTS)
         modal_update_size_limits(*m);
       else
@@ -4441,7 +4784,18 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
   if (type == XCB_CLIENT_MESSAGE)
   {
     xcb_client_message_event_t *message = (xcb_client_message_event_t *)ev;
-    if (message->type == g_wm->atoms()._REAPERX_POPUP_PIXMAP)
+    if (message->type == g_wm->atoms().surface_id && message->format == 32)
+    {
+      for (const auto &kv : g_bridges)
+        if (kv.val->frame == message->window)
+        {
+          if (kv.val->surface_id != message->data.data32[0]) swell_xwl_detach(kv.val->direct);
+          kv.val->surface_id = message->data.data32[0];
+          attach_direct_editor(kv.val);
+          break;
+        }
+    }
+    else if (message->type == g_wm->atoms()._REAPERX_POPUP_PIXMAP)
       popup_pixmap_named(message);
     else
       handle_xdnd_from_plugin(message);
@@ -4454,7 +4808,7 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
     for (auto &kv : g_captures)
     {
       Capture *c = kv.val;
-      if (kv.key != c->parent_win || c->plugin_win != window ||
+      if (c->plugin_win != window ||
           (int32_t)(ev->full_sequence - c->sequence) < 0)
         continue;
       if (type == XCB_REPARENT_NOTIFY)
@@ -4466,10 +4820,8 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
       }
       HWND hwnd = c->hwnd;
       XWaylandBridge *bridge = (XWaylandBridge *)hwnd->m_private_data;
-      swell_wayland_view_reset_gl(c->view);
       bridge->cap = NULL;
       cleanup_capture(c);
-      if (bridge->view) swell_wayland_view_invalidate(bridge->view);
       if (!bridge->external_gl) SetTimer(hwnd, 1, 100, NULL);
       return;
     }
@@ -4481,6 +4833,7 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
     if (c && c->plugin_win == parent)
     {
       update_gui_window(c);
+      update_worker_editor(c);
       return;
     }
   }
@@ -4494,7 +4847,8 @@ static void bridge_handle_event(xcb_generic_event_t *ev, xcb_window_t container)
       on_popup_mapped(((xcb_map_notify_event_t *)ev)->window);
       break;
     case XCB_UNMAP_NOTIFY:
-      on_popup_unmapped(((xcb_unmap_notify_event_t *)ev)->window);
+      if (c) cleanup_capture(c);
+      else on_popup_unmapped(((xcb_unmap_notify_event_t *)ev)->window);
       break;
     case XCB_CONFIGURE_NOTIFY:
       on_window_configured((xcb_configure_notify_event_t *)ev);
@@ -4516,19 +4870,14 @@ static void dismiss_popups(Capture *c)
       const Capture::PopupWin &p = *c->popups.Get(popup_idx);
       if (p.input.GetSize()) ++levels;
     }
-    xcb_key_symbols_t *symbols = xcb_key_symbols_alloc(c->connection);
-    xcb_keycode_t *codes = symbols ? xcb_key_symbols_get_keycode(symbols, XKB_KEY_Escape) : NULL;
-    const int keycode = codes ? codes[0] : 0;
-    free(codes);
-    if (symbols) xcb_key_symbols_free(symbols);
+    const xcb_keycode_t keycode = escape_keycode(c->connection);
     if (keycode)
       for (int i = 0; i < wdl_max(levels, 1); ++i)
       {
         forward_key(c->connection, c->root_popup, keycode, 0, true);
         forward_key(c->connection, c->root_popup, keycode, 0, false);
       }
-    xcb_set_input_focus(
-        c->connection, XCB_INPUT_FOCUS_POINTER_ROOT, swell_xcb_screen(c->connection)->root, XCB_CURRENT_TIME);
+    xcb_set_input_focus(c->connection, XCB_INPUT_FOCUS_PARENT, g_wm->host_focus_window(), XCB_CURRENT_TIME);
     xcb_flush(c->connection);
   }
 }
@@ -4536,10 +4885,14 @@ static void dismiss_popups(Capture *c)
 bool xw_bridge_dismiss_popups()
 {
   bool any = false;
+  if (s_menu_worker && g_atomic_int_get(&menu_owner))
+  {
+    s_menu_worker->request(MenuWorker::DISMISS);
+    any = true;
+  }
   for (auto &kv : g_captures)
   {
     Capture *c = kv.val;
-    if (!c || kv.key != c->parent_win) continue;
     if (has_input_popup(c))
     {
       dismiss_popups(c);
@@ -4561,8 +4914,8 @@ bool xw_bridge_popup_blocks_close(HWND hwnd)
   for (auto &kv : g_captures)
   {
     Capture *c = kv.val;
-    if (kv.key != c->parent_win) continue;
-    if (capture_owned_by(c, hwnd) && has_input_popup(c)) return true;
+    if (capture_owned_by(c, hwnd) && (has_input_popup(c) ||
+        (c->plugin_win && c->plugin_win == (xcb_window_t)g_atomic_int_get(&menu_owner)))) return true;
   }
   return false;
 }
@@ -4573,13 +4926,17 @@ bool xw_bridge_close_owned(HWND hwnd)
   for (auto &kv : g_captures)
   {
     Capture *c = kv.val;
-    if (!c || kv.key != c->parent_win) continue;
     if (!capture_owned_by(c, hwnd)) continue;
+    if (s_menu_worker && worker_has_window(c))
+    {
+      s_menu_worker->request(MenuWorker::CLOSE, c->plugin_win);
+      any = true;
+    }
     if (c->popups.GetSize())
     {
       any = true;
       dismiss_popups(c);
-      while (c->popups.GetSize()) canvas_remove_popup(c, c->popups.GetLast()->x11_win);
+      while (c->popups.GetSize()) canvas_remove_popup(c, c->popups.GetLast());
     }
     if (c->modals.GetSize() && c->connection)
     {
@@ -4588,7 +4945,7 @@ bool xw_bridge_close_owned(HWND hwnd)
         Capture::ModalWin &md = *c->modals.Get(modal_idx);
         if (!md.x11_win) continue;
         any = true;
-        modal_request_close(c, md.x11_win);
+        modal_request_close(c->connection, md.x11_win);
       }
       xcb_flush(c->connection);
     }
@@ -4761,17 +5118,19 @@ void init_private_xwayland()
 
 static void detach_view(XWaylandBridge *bridge)
 {
+  swell_xwl_detach(bridge->direct);
 #ifdef SWELL_WAYLAND_VST3
   if (bridge->native) swell_vst3_position(bridge->native, NULL);
 #endif
   Capture *c = bridge->cap;
   if (c)
   {
+    forget_worker_editor(c);
     for (int button = 1; button < 32; ++button)
       if (c->view_buttons & (1u << button)) fake_button(c->connection, button, false);
     set_editor_buttons(c, 0);
     dismiss_popups(c);
-    while (c->popups.GetSize()) canvas_remove_popup(c, c->popups.GetLast()->x11_win);
+    while (c->popups.GetSize()) canvas_remove_popup(c, c->popups.GetLast());
     for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
     {
       Capture::ModalWin &m = *c->modals.Get(modal_idx);
@@ -4802,6 +5161,7 @@ static void xw_destroy(HWND hwnd)
   g_source_destroy(bridge->event_source);
   g_source_unref(bridge->event_source);
   KillTimer(hwnd, 1);
+  swell_xwl_detach(bridge->direct);
   const xcb_window_t plugin = bridge->cap ? bridge->cap->plugin_win : XCB_NONE;
   if (bridge->cap)
   {
@@ -4845,6 +5205,8 @@ static void xwayland_disconnected()
     if (c->hwnd) xw_destroy(c->hwnd);
     else cleanup_capture(c);
   }
+  stop_worker();
+  swell_xwl_stop();
 }
 
 static void xw_size(HWND hwnd)
@@ -4918,8 +5280,10 @@ static void xw_size(HWND hwnd)
     return;
   }
   const bool empty = visible.right <= visible.left || visible.bottom <= visible.top;
-  bridge->source_x = visible.left - origin.x;
-  bridge->source_y = visible.top - origin.y;
+  const RECT clip = {visible.left - origin.x, visible.top - origin.y,
+      visible.right - origin.x, visible.bottom - origin.y};
+  const bool clip_changed = memcmp(&clip, &bridge->clip, sizeof(clip)) != 0;
+  bridge->clip = clip;
   RECT r = {visible.left - top->m_position.left, visible.top - top->m_position.top,
       visible.right - top->m_position.left, visible.bottom - top->m_position.top};
   if (bridge->host != top)
@@ -4942,24 +5306,14 @@ static void xw_size(HWND hwnd)
   if (bridge->view) swell_wayland_view_show(bridge->view, !empty && IsWindowVisible(hwnd));
   const bool changed = !bridge->has_last_size_pos || memcmp(&size, &bridge->last_size_pos, sizeof(size));
   Capture *c = bridge->cap;
-  if (changed)
-  {
-    if (c && c->popup_canvas)
-    {
-      const uint32_t dimensions[] = {(uint32_t)width, (uint32_t)height};
-      xcb_configure_window(wm_connection(), bridge->parent,
-          XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, dimensions);
-      xcb_flush(wm_connection());
-    }
-    else
-      place_container(bridge, width, height);
-  }
+  if (changed || clip_changed) place_container(bridge, width, height, clip);
   if (c)
   {
     c->view = bridge->view;
-    c->source_x = bridge->source_x;
-    c->source_y = bridge->source_y;
-    if (changed) refresh_pixmap(c);
+    c->source_x = bridge->clip.left;
+    c->source_y = bridge->clip.top;
+    if (empty) forget_worker_editor(c);
+    else update_worker_editor(c);
     for (int modal_idx = 0; modal_idx < c->modals.GetSize(); ++modal_idx)
     {
       Capture::ModalWin &m = *c->modals.Get(modal_idx);
@@ -4977,6 +5331,7 @@ static void xw_size(HWND hwnd)
     refresh_native_offset(c);
     canvas_update_input(c);
   }
+  attach_direct_editor(bridge);
   bridge->placed = empty || (bridge->view && swell_wayland_view_surface(bridge->view));
   bridge->last_size_pos = size;
   bridge->has_last_size_pos = true;
@@ -5051,6 +5406,18 @@ static LRESULT xw_bridge_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
           *(int *)(INT_PTR)wParam = geometry->width;
           *(int *)(INT_PTR)lParam = geometry->height;
           free(geometry);
+        }
+      }
+      break;
+    case WM_KILLFOCUS:
+      if (Capture *c = capture_for_hwnd(hwnd))
+      {
+        if (!g_wm || c->modals.GetSize() || c->popups.GetSize() || worker_has_window(c)) break;
+        const xcb_window_t focus = input_focus_in(c->connection, c->parent_win);
+        if (focus && focus != c->parent_win)
+        {
+          xcb_set_input_focus(c->connection, XCB_INPUT_FOCUS_PARENT, g_wm->host_focus_window(), XCB_CURRENT_TIME);
+          xcb_flush(c->connection);
         }
       }
       break;
@@ -5171,14 +5538,22 @@ HWND xw_bridge_create(HWND parent, void **wref, const RECT *rect, const char *br
   free(xcb_xkb_use_extension_reply(connection, xkb, NULL));
   xcb_screen_t *screen = swell_xcb_screen(connection);
   const int width = wdl_max(rect->right - rect->left, 1), height = wdl_max(rect->bottom - rect->top, 1);
-  const xcb_window_t container = xcb_generate_id(connection);
+  const xcb_window_t frame = xcb_generate_id(connection), container = xcb_generate_id(connection);
   const uint32_t attributes[] = {screen->white_pixel, XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE};
-  xcb_create_window(connection, XCB_COPY_FROM_PARENT, container, screen->root, 0, 0, width, height, 0,
-      XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, attributes);
+  const int step = swell_wayland_xwayland_buffer_scale();
+  xcb_create_window(connection, XCB_COPY_FROM_PARENT, frame, screen->root, 0, 0, step, step, 0,
+      XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, 0, NULL);
+  xcb_create_window(connection, XCB_COPY_FROM_PARENT, container, frame, 0, 0, width, height, 0,
+      XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT,
+      XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, attributes);
   xcb_icccm_wm_hints_t hints = {};
   xcb_icccm_wm_hints_set_input(&hints, false);
-  xcb_icccm_set_wm_hints(connection, container, &hints);
+  xcb_icccm_set_wm_hints(connection, frame, &hints);
+  g_wm->set_wm_state(connection, frame, WM_STATE_NORMAL);
   xcb_map_window(connection, container);
+  xcb_map_window(connection, frame);
+  const uint32_t override_redirect = true;
+  xcb_change_window_attributes(connection, frame, XCB_CW_OVERRIDE_REDIRECT, &override_redirect);
   xcb_flush(connection);
   HWND hwnd = new HWND__(parent, 0, rect, NULL, true, xw_bridge_proc);
   hwnd->m_classname = bridge_class_name;
@@ -5186,6 +5561,7 @@ HWND xw_bridge_create(HWND parent, void **wref, const RECT *rect, const char *br
   bridge->connection = connection;
   bridge->event_source = watch_xcb_connection(connection, container);
   bridge->parent = container;
+  bridge->frame = frame;
   hwnd->m_private_data = (INT_PTR)bridge;
   g_bridges.Insert(hwnd, bridge);
   *wref = (void *)(uintptr_t)container;
@@ -5198,7 +5574,10 @@ HWND xw_bridge_create(HWND parent, void **wref, const RECT *rect, const char *br
     return NULL;
   }
   if (!bridge->has_last_size_pos)
-    place_container(bridge, width, height);
+  {
+    const RECT clip = {0, 0, width, height};
+    place_container(bridge, width, height, clip);
+  }
   SetTimer(hwnd, 1, 100, NULL);
   hwnd->Release();
   return hwnd;
@@ -5246,7 +5625,7 @@ bool xw_bridge_key_wanted_by_host(HWND hwnd, uint32_t code, unsigned state)
   XWaylandBridge *bridge = g_bridges.Get(hwnd);
   if (!bridge || bridge->external_gl) return false;
   Capture *c = bridge->cap;
-  if (c && (c->popups.GetSize() || c->modals.GetSize())) return false;
+  if (c && (c->popups.GetSize() || c->modals.GetSize() || worker_has_window(c))) return false;
   void *hook = GetProp(hwnd, "SWELL_XBRIDGE_KBHOOK_CHECK");
   HWND parent = hook ? GetParent(hwnd) : NULL;
   if (!parent) return false;

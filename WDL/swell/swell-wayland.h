@@ -46,7 +46,30 @@ static inline int swell_wayland_output_scale(int physical, int logical, int inte
   return integer_scale * SWELL_WAYLAND_SCALE_ONE;
 }
 
+static const int max_window_size_pixels = 32768;
+
+static inline int ceil_scale(int v, int s)
+{
+  const int64_t n = (int64_t)v * SWELL_WAYLAND_SCALE_ONE;
+  return (int)(n / s + (n % s > 0));
+}
+
+static inline int floor_scale(int v, int s)
+{
+  const int64_t n = (int64_t)v * SWELL_WAYLAND_SCALE_ONE;
+  return (int)(n / s - (n % s < 0));
+}
+
+static inline int min_logical_size(int pixels, int scale)
+{
+  if (pixels <= 0) return 0;
+  const int64_t minimum = (int64_t)pixels * SWELL_WAYLAND_SCALE_ONE - SWELL_WAYLAND_SCALE_ONE / 2;
+  return (int)((minimum + scale - 1) / scale);
+}
+
+struct wl_subsurface;
 struct wl_surface;
+struct wl_region;
 struct _cairo;
 typedef struct _cairo cairo_t;
 
@@ -55,17 +78,15 @@ enum { SWELL_WAYLAND_MOUSE_ENTER = 0x2a1, SWELL_WAYLAND_MOUSE_LEAVE = 0x2a3 };
 struct SWELL_WaylandView;
 struct SWELL_WaylandViewCallbacks
 {
-  bool (*draw)(SWELL_WaylandView *, void *, cairo_t *);
+  void (*draw)(void *, cairo_t *);
   bool (*mouse)(SWELL_WaylandView *, void *, UINT, int, int, int, unsigned);
   bool (*key)(SWELL_WaylandView *, void *, bool, uint32_t, uint32_t, unsigned);
   void (*close)(SWELL_WaylandView *, void *);
   void (*focus)(SWELL_WaylandView *, void *, bool);
-  void (*gl_reset)(SWELL_WaylandView *, void *);
   void (*resize)(SWELL_WaylandView *, void *, int, int);
 };
 SWELL_WaylandView *swell_wayland_view_create(HWND owner, SWELL_WaylandView *parent, const RECT *rect, SWELL_WaylandSurfaceRole role, const SWELL_WaylandViewCallbacks *callbacks, void *data);
 void swell_wayland_view_destroy(SWELL_WaylandView *view);
-void swell_wayland_view_reset_gl(SWELL_WaylandView *view);
 void swell_wayland_view_cancel_input(SWELL_WaylandView *view);
 bool swell_wayland_view_begin_move(SWELL_WaylandView *view);
 void swell_wayland_view_move(SWELL_WaylandView *view, const RECT *rect);
@@ -83,8 +104,59 @@ void swell_wayland_view_fullscreen(SWELL_WaylandView *view);
 void swell_wayland_view_set_decorated(SWELL_WaylandView *view, bool decorated);
 void swell_wayland_view_set_size_limits(SWELL_WaylandView *view, int min_width, int min_height, int max_width, int max_height);
 void swell_wayland_view_set_input(SWELL_WaylandView *view, bool enabled);
+wl_region *swell_wayland_make_region(int scale, const RECT *rects, int count);
 void swell_wayland_view_set_input_region(SWELL_WaylandView *view, const RECT *rects, int count);
 void swell_wayland_view_rect(SWELL_WaylandView *view, RECT *rect);
+int swell_wayland_layout_scale();
 const char *swell_wayland_view_output(SWELL_WaylandView *view, RECT *rect);
-wl_surface *swell_wayland_view_surface(SWELL_WaylandView *view);
+int swell_wayland_xwayland_buffer_scale();
+wl_surface *swell_wayland_view_surface(SWELL_WaylandView *view, int *scale = NULL);
 bool swell_wayland_first_uri_path(const char *data, size_t size, char *out, size_t capacity);
+
+struct wl_display;
+struct wl_event_queue;
+struct wl_shm;
+struct wl_registry;
+struct wl_seat;
+struct xdg_wm_base;
+struct pollfd;
+struct xdg_surface;
+struct xdg_toplevel;
+
+struct PopupParent
+{
+  const char *app_id = NULL;
+  xdg_toplevel *toplevel = NULL;
+  xdg_surface *role = NULL;
+  wl_surface *surface = NULL, *editor = NULL;
+  int x = 0, y = 0, scale = SWELL_WAYLAND_SCALE_ONE;
+  uint32_t seat = 0;
+};
+
+xdg_wm_base *swell_wayland_bind_shell(wl_registry *, uint32_t name, uint32_t version);
+void *swell_wayland_queue_wrapper(void *proxy, wl_event_queue *);
+void swell_wayland_release_seat(wl_seat *);
+void swell_wayland_block_host_input(wl_display *, bool);
+void swell_wayland_set_menu_input_parent(wl_display *, wl_surface *, bool);
+bool swell_wayland_commit_blank(wl_shm *, wl_surface *, int width, int height, POINT &buffer_size);
+int swell_wayland_poll(wl_display *, wl_event_queue *, pollfd *, unsigned, bool read, int timeout);
+void swell_wayland_cancel_read();
+wl_display *swell_wayland_display();
+wl_display *swell_wayland_popup_parent(SWELL_WaylandView *, PopupParent &);
+
+bool swell_load_wlserver();
+int swell_xwl_raw_start(wl_display *);
+void swell_xwl_stop();
+void swell_xwl_enter_editor(uint32_t window);
+bool swell_xwl_editor_input(HWND hwnd, SWELL_WaylandView *view);
+void swell_xwl_set_locked_editor(wl_surface *surface);
+wl_surface *swell_xwl_editor_parent(wl_surface *);
+wl_subsurface *swell_xwl_attach(uint32_t, wl_surface *, int, int, int, uint32_t editor = 0,
+    int notify = -1, wl_surface *key_parent = NULL);
+void swell_xwl_detach(wl_subsurface *&role);
+xdg_wm_base *swell_xwl_menu_shell(wl_event_queue *);
+uint32_t swell_wayland_input_serial();
+void swell_wayland_consume_key_release(uint32_t code);
+void swell_xwl_record_press(wl_surface *, uint32_t seat, uint32_t serial);
+void swell_xwl_forget_press(wl_surface *);
+wl_surface *swell_xwl_last_press(uint32_t seat, uint32_t *serial = NULL);

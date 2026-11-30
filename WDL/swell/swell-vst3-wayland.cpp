@@ -168,7 +168,7 @@ public:
 
   wl_display *connect(Owner owner, bool early)
   {
-    wl_display *display = swell_wayland_client_open(swell_vst3_display());
+    wl_display *display = swell_wayland_client_open(swell_wayland_display());
     if (display && !clients.Add({display, owner, early, NULL}))
     {
       swell_wayland_client_close(display);
@@ -363,7 +363,7 @@ class Frame : public WithRunLoop<IPlugFrame>, public IWaylandFrame
   wl_display *implicit = NULL;
 public:
   bool native = true;
-  int scale() const { return native ? swell_vst3_scale() : SWELL_WAYLAND_SCALE_ONE; }
+  int scale() const { return native ? swell_wayland_layout_scale() : SWELL_WAYLAND_SCALE_ONE; }
   Frame(IPlugFrame *f, IPlugView *v, IPlugView *wrapped) : original(f), outer(v), inner(wrapped) {}
   uint32 addRef() override { return RefCounted::addRef(); }
   uint32 release() override { return RefCounted::release(); }
@@ -427,7 +427,7 @@ class View : public RefCounted<IPlugView>, public IPlugViewContentScaleSupport
   IPtr<IPlugViewContentScaleSupport> scaling;
   Host::Owner owner;
   float requested_scale = 0;
-  int scale() const { return frame ? frame->scale() : swell_vst3_scale(); }
+  int scale() const { return frame ? frame->scale() : swell_wayland_layout_scale(); }
 public:
   uint32 addRef() override { return RefCounted::addRef(); }
   uint32 release() override { return RefCounted::release(); }
