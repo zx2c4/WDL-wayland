@@ -60,7 +60,6 @@ struct SWELL_VST3Factory
   ffi_closure *closure;
   void *entry;
   Steinberg::IPluginFactory *(*original)();
-  int id;
   bool native_host = false;
   Steinberg::IPtr<Steinberg::FUnknown> host;
 };
@@ -106,11 +105,6 @@ public:
 
 class Host : public RefCounted<IWaylandHost>
 {
-public:
-  struct Owner
-  {
-    int module, instance;
-  };
   struct Watch
   {
     IPtr<Linux::IEventHandler> handler;
@@ -141,40 +135,14 @@ public:
   struct Client
   {
     wl_display *display;
-    Owner owner;
-    bool early;
     Watch *watches;
   };
-  struct Scope
-  {
-    Owner owner;
-    wl_display *offer = NULL;
-    Scope *previous;
-    explicit Scope(Owner o) : owner(o), previous(current) { current = this; }
-    ~Scope() { current = previous; }
-  };
-  static thread_local Scope *current;
   WDL_TypedBuf<Client> clients;
+public:
   static Host &get()
   {
     static Host host;
     return host;
-  }
-  static int nextId()
-  {
-    static gint last;
-    return g_atomic_int_add(&last, 1) + 1;
-  }
-
-  wl_display *connect(Owner owner, bool early)
-  {
-    wl_display *display = swell_wayland_client_open(swell_vst3_display());
-    if (display && !clients.Add({display, owner, early, NULL}))
-    {
-      swell_wayland_client_close(display);
-      return NULL;
-    }
-    return display;
   }
   tresult registerHandler(Linux::IRunLoop *loop, Linux::IEventHandler *handler, int fd)
   {
@@ -200,31 +168,6 @@ public:
         }
     return loop->unregisterEventHandler(handler);
   }
-  wl_display *existing(Owner owner, bool &ambiguous)
-  {
-    wl_display *found = NULL;
-    int best = 0;
-    bool unscoped = false;
-    ambiguous = false;
-    for (const Client &c : clients)
-    {
-      if (!c.early) continue;
-      if (!c.owner.module)
-      {
-        unscoped = true;
-        continue;
-      }
-      if (c.owner.module != owner.module ||
-          (c.owner.instance && c.owner.instance != owner.instance)) continue;
-      const int rank = c.owner.instance ? 2 : 1;
-      if (rank < best) continue;
-      ambiguous = rank == best;
-      best = rank;
-      found = c.display;
-    }
-    if (!found && unscoped) ambiguous = true;
-    return ambiguous ? NULL : found;
-  }
   tresult queryInterface(const TUID interface_id, void **out) override
   {
     if (!out) return kInvalidArgument;
@@ -234,13 +177,13 @@ public:
   }
   wl_display *openWaylandConnection() override
   {
-    if (current && current->offer)
+    wl_display *display = swell_wayland_client_open(swell_vst3_display());
+    if (display && !clients.Add({display, NULL}))
     {
-      wl_display *display = current->offer;
-      current->offer = NULL;
-      return display;
+      swell_wayland_client_close(display);
+      return NULL;
     }
-    return connect(current ? current->owner : Owner{}, true);
+    return display;
   }
   tresult closeWaylandConnection(wl_display *display) override
   {
@@ -264,8 +207,6 @@ public:
     while (clients.GetSize()) closeWaylandConnection(clients.Get()[clients.GetSize()-1].display);
   }
 };
-
-thread_local Host::Scope *Host::current;
 
 template<class T> class WithRunLoop : public RefCounted<T>, public Linux::IRunLoop
 {
@@ -360,7 +301,6 @@ class Frame : public WithRunLoop<IPlugFrame>, public IWaylandFrame
   IPtr<IPlugFrame> original;
   IPlugView *outer, *inner;
   HWND parent = NULL;
-  wl_display *implicit = NULL;
 public:
   bool native = true;
   int scale() const { return native ? swell_vst3_scale() : SWELL_WAYLAND_SCALE_ONE; }
@@ -383,8 +323,6 @@ public:
   }
   void setParent(HWND hwnd)
   {
-    if (implicit) Host::get().closeWaylandConnection(implicit);
-    implicit = NULL;
     if (hwnd) hwnd->Retain();
     if (parent)
     {
@@ -393,7 +331,6 @@ public:
     }
     parent = hwnd;
   }
-  void ownConnection(wl_display *display) { implicit = display; }
   void detach() { outer = NULL; setParent(NULL); }
   ~Frame() { setParent(NULL); }
 
@@ -425,14 +362,13 @@ class View : public RefCounted<IPlugView>, public IPlugViewContentScaleSupport
   IPtr<IPlugView> original;
   IPtr<Frame> frame;
   IPtr<IPlugViewContentScaleSupport> scaling;
-  Host::Owner owner;
   float requested_scale = 0;
   int scale() const { return frame ? frame->scale() : swell_vst3_scale(); }
 public:
   uint32 addRef() override { return RefCounted::addRef(); }
   uint32 release() override { return RefCounted::release(); }
-  View(IPlugView *v, Host::Owner o) : original(owned(v)),
-      scaling(query<IPlugViewContentScaleSupport>(v, IPlugViewContentScaleSupport_iid)), owner(o) {}
+  explicit View(IPlugView *v) : original(owned(v)),
+      scaling(query<IPlugViewContentScaleSupport>(v, IPlugViewContentScaleSupport_iid)) {}
   ~View() { if (frame) frame->detach(); }
   tresult queryInterface(const TUID interface_id, void **out) override
   {
@@ -444,7 +380,6 @@ public:
   }
   tresult setFrame(IPlugFrame *f) override
   {
-    Host::Scope scope(owner);
     IPtr<Frame> next = owned(f ? new Frame(f, this, original) : NULL);
     const tresult result = original->setFrame(next);
     if (result == kResultOk || !f)
@@ -470,14 +405,7 @@ public:
         IPtr<Frame> f = frame;
         f->setParent(hwnd);
         f->native = true;
-        Host::Scope scope(owner);
-        bool ambiguous = false;
-        wl_display *client = Host::get().existing(owner, ambiguous);
-        if (!client && !ambiguous) client = scope.offer = Host::get().connect(owner, false);
-        wl_surface *surface = client ? f->getWaylandSurface(client) : NULL;
-        tresult result = surface ? original->attached(surface, kPlatformTypeWaylandSurfaceID) : kResultFalse;
-        if (scope.offer) f->ownConnection(scope.offer);
-        if (result == kResultOk) return result;
+        if (original->attached(NULL, kPlatformTypeWaylandSurfaceID) == kResultOk) return kResultOk;
         f->setParent(NULL);
       }
       if (original->isPlatformTypeSupported(type) != kResultOk) return kResultFalse;
@@ -561,11 +489,10 @@ class Instance : public RefCounted<IComponent>
     tresult setComponentHandler(IComponentHandler *h) override { return ctl->setComponentHandler(h); }
     IPlugView *createView(FIDString name) override
     {
-      Host::Scope scope(owner.host_id);
       IPlugView *view = ctl->createView(name);
       if (view && !owner.native_host && view->isPlatformTypeSupported(kPlatformTypeWaylandSurfaceID) == kResultOk &&
           view->isPlatformTypeSupported("") != kResultOk)
-        return new View(view, owner.host_id);
+        return new View(view);
       return view;
     }
   };
@@ -573,7 +500,6 @@ class Instance : public RefCounted<IComponent>
   IPtr<FUnknown> component_host, controller_host;
   IPtr<FUnknown> original;
   IPtr<IComponent> component;
-  Host::Owner host_id;
   bool native_host = false;
   Controller controller;
 
@@ -581,14 +507,13 @@ class Instance : public RefCounted<IComponent>
   {
     native_host = hosts_wayland(ctx);
     IPtr<FUnknown> next = context(native_host ? NULL : ctx);
-    Host::Scope scope(host_id);
     const tresult result = plugin->initialize(native_host ? ctx : next.get());
     if (result == kResultOk) host = next;
     return result;
   }
 public:
-  Instance(FUnknown *obj, int module) : original(obj), component(query<IComponent>(obj, IComponent_iid)),
-      host_id{module, Host::nextId()}, controller(*this, obj) {}
+  explicit Instance(FUnknown *obj) : original(obj), component(query<IComponent>(obj, IComponent_iid)),
+      controller(*this, obj) {}
   tresult queryInterface(const TUID interface_id, void **out) override
   {
     if (!out) return kInvalidArgument;
@@ -647,7 +572,6 @@ public:
   {
     module.native_host = hosts_wayland(ctx);
     IPtr<FUnknown> next = context(module.native_host ? NULL : ctx);
-    Host::Scope scope({module.id, 0});
     const tresult result = factory3->setHostContext(module.native_host ? ctx : next.get());
     if (result == kResultOk) module.host = next;
     return result;
@@ -660,7 +584,7 @@ public:
          equal(interface_id, FUnknown_iid) || equal(interface_id, IPluginBase_iid)))
     {
       IPtr<FUnknown> obj = owned((FUnknown *)*out);
-      IPtr<Instance> instance = owned(new Instance(obj, module.id));
+      IPtr<Instance> instance = owned(new Instance(obj));
       result = instance->queryInterface(interface_id, out);
     }
     return result;
@@ -679,7 +603,6 @@ void *swell_vst3_factory(SWELL_VST3Factory **slot, void *entry)
 {
   if (*slot) return (*slot)->entry;
   SWELL_VST3Factory *f = new SWELL_VST3Factory;
-  f->id = Host::nextId();
   f->original = (Steinberg::IPluginFactory *(*)())entry;
   f->closure = (ffi_closure *)ffi_closure_alloc(sizeof(ffi_closure), &f->entry);
   if (f->closure && ffi_prep_cif(&f->cif, FFI_DEFAULT_ABI, 0, &ffi_type_pointer, NULL) == FFI_OK &&
