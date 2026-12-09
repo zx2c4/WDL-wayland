@@ -463,17 +463,32 @@ on_preproc_error:
           char buf2[2048];
 #ifdef _WIN32
           snprintf(buf2,sizeof(buf2),"disasm \"%s\"",buf);
+#elif defined(__APPLE__)
+          fp = fopen("/tmp/disasm.py","w");
+          if (fp)
+          {
+            // needs pip3 install capstone
+#ifdef __aarch64__
+            const char *mode = "CS_ARCH_ARM64, CS_MODE_ARM";
+#else
+            const char *mode = "CS_ARCH_X86, CS_MODE_64";
+#endif
+            fprintf(fp,"from capstone import Cs, %s\n"
+              "import sys\n"
+              "CODE = sys.stdin.buffer.read()\n"
+              "md = Cs(%s)\n"
+              "for i in md.disasm(CODE, 0x1000):\n"
+              "\tprint(f\"0x{i.address:x}:\t{i.bytes.hex()}\t{i.mnemonic}\t{i.op_str}\")\n",mode,mode);
+            fclose(fp);
+          }
+          snprintf(buf2,sizeof(buf2), "python3 /tmp/disasm.py < \"%s\"",buf);
 #else
   #ifdef __aarch64__
           snprintf(buf2,sizeof(buf2), "objdump -D -b binary -maarch64 \"%s\"",buf);
   #elif defined(__arm__)
           snprintf(buf2,sizeof(buf2), "objdump -D -b binary -m arm \"%s\"",buf);
   #elif defined(__LP64__)
-          #ifdef __APPLE__
-            snprintf(buf2,sizeof(buf2),"distorm3 --b64 \"%s\"",buf);
-          #else
-            snprintf(buf2,sizeof(buf2),"objdump -D -b binary -m i386:x86-64 \"%s\"",buf);
-          #endif
+          snprintf(buf2,sizeof(buf2),"objdump -D -b binary -m i386:x86-64 \"%s\"",buf);
   #else
           snprintf(buf2,sizeof(buf2),"distorm3 --b32 \"%s\"",buf);
   #endif
