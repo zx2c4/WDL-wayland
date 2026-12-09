@@ -1,5 +1,6 @@
 CC=gcc
 CFLAGS=-g -DWDL_FFT_REALSIZE=8  -Wall -Wno-unused-function -Wno-multichar -Wno-unused-result -Wshadow -Wtype-limits
+CXXFLAGS=
 LFLAGS=
 CXX=g++
 PKG_CONFIG = pkg-config
@@ -85,7 +86,8 @@ ifndef NO_GFX
     CLANG_VER := $(shell clang --version|head -n 1| sed 's/.*version \([0-9][0-9]*\).*/\1/' )
     CLANG_GT_9 := $(shell [ $(CLANG_VER) -gt 9 ] && echo true )
     ifeq ($(CLANG_GT_9),true)
-      CFLAGS += -mmacosx-version-min=10.7 -stdlib=libc++
+      CFLAGS += -mmacosx-version-min=10.7
+      CXXFLAGS += -stdlib=libc++
     else
       CFLAGS += -mmacosx-version-min=10.5
     endif
@@ -137,7 +139,7 @@ asm-nseel-x64-sse.o: asm-nseel-x64-sse.asm
 	nasm -D AMD64ABI -f $(ASM_FMT) $(NASM_OPTS) asm-nseel-x64-sse.asm
 
 endif
-CXXFLAGS=$(CFLAGS)
+CXXFLAGS+=$(CFLAGS)
 
 ifeq ($(CXX),g++)
   GCC_VER := $(shell $(CXX) --version|head -n 1| sed 's/.* \([0-9][0-9]*\)[.][0-9.]*/\1/' )
