@@ -192,7 +192,6 @@ typedef struct _compileContext
   opcodeRec *result;
   char last_error_string[256];
 
-  void *scanner;
   const char *rdbuf_start, *rdbuf, *rdbuf_end;
 
   llBlock *tmpblocks, // used while compiling, and freed after compiling

@@ -141,7 +141,7 @@
 #include "y.tab.h"
 #include "ns-eel-int.h"
   
-#define scanner context->scanner
+#define scanner context
 #define YY_(x) ("")
 
 

@@ -155,9 +155,6 @@ endif
 gen-yacc:
 	yacc -v -d eel2.y
 
-gen-lex:  # the output of this, lex.nseel.c, is unused because we have a handwritten parser instead
-	flex eel2.l
-
 %.o : %.mm
 	$(CXX) $(CXXFLAGS) -c -o $@ $^
 
@@ -170,4 +167,4 @@ eel_pp: eel_pp.o $(OBJS) $(OBJS2)
 clean:
 	-rm -f -- loose_eel loose_eel.o eel_pp.o eel_pp $(OBJS) $(SWELL_OBJS) $(LICE_OBJS)
 
-.PHONY: clean gen-lex gen-yacc
+.PHONY: clean gen-yacc

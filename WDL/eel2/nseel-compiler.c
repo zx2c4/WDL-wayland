@@ -4538,6 +4538,7 @@ typedef struct topLevelCodeSegmentRec {
   int tmptable_use;
 } topLevelCodeSegmentRec;
 
+int nseelparse(compileContext* context);
 
 NSEEL_CODEHANDLE NSEEL_code_compile_ex(NSEEL_VMCTX _ctx, const char *_expression, int lineoffs, int compile_flags)
 {
@@ -4827,39 +4828,16 @@ NSEEL_CODEHANDLE NSEEL_code_compile_ex(NSEEL_VMCTX _ctx, const char *_expression
       }
     }
 
-   {
-     int nseelparse(compileContext* context);
-     void nseelrestart (void *input_file ,void *yyscanner );
 
      ctx->rdbuf_start = _expression;
 
-#ifdef NSEEL_SUPER_MINIMAL_LEXER
-
      ctx->rdbuf = expr;
      ctx->rdbuf_end = endptr;
      if (!nseelparse(ctx) && !ctx->errVar)
      {
        start_opcode = ctx->result;
      }
-#else
-
-     nseelrestart(NULL,ctx->scanner);
-
-     ctx->rdbuf = expr;
-     ctx->rdbuf_end = endptr;
-
-     if (!nseelparse(ctx) && !ctx->errVar)
-     {
-       start_opcode = ctx->result;
-     }
-     if (ctx->errVar)
-     {
-       const char *p=expr;
-       ctx->errVar += expr-_expression;
-     }
-#endif
      ctx->rdbuf = NULL;
-   }
            
     if (start_opcode)
     {
@@ -5267,23 +5245,6 @@ void NSEEL_code_free(NSEEL_CODEHANDLE code)
 NSEEL_VMCTX NSEEL_VM_alloc() // return a handle
 {
   compileContext *ctx=calloc(1,sizeof(compileContext));
-
-  #ifdef NSEEL_SUPER_MINIMAL_LEXER
-    if (ctx) ctx->scanner = ctx;
-  #else
-    if (ctx)
-    {
-      int nseellex_init(void ** ptr_yy_globals);
-      void nseelset_extra(void *user_defined , void *yyscanner);
-      if (nseellex_init(&ctx->scanner))
-      {
-        free(ctx);
-        return NULL;
-      }
-      nseelset_extra(ctx,ctx->scanner);
-    }
-  #endif
-
   if (ctx) 
   {
     ctx->ram_state = __newBlock_align(&ctx->ctx_pblocks,sizeof(*ctx->ram_state),16,0);
@@ -5363,15 +5324,6 @@ void NSEEL_VM_free(NSEEL_VMCTX _ctx) // free when done with a VM and ALL of its 
     freeBlocks(&ctx->blocks_head_code,1);
     freeBlocks(&ctx->blocks_head_data,0);
 
-
-    #ifndef NSEEL_SUPER_MINIMAL_LEXER
-      if (ctx->scanner)
-      {
-       int nseellex_destroy(void *yyscanner);
-       nseellex_destroy(ctx->scanner);
-      }
-    #endif
-    ctx->scanner=0;
     if (ctx->has_used_global_vars)
     {
       nseel_globalVarItem *p = NULL;

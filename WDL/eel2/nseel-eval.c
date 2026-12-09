@@ -243,227 +243,180 @@ in_string:
 }
 
 
-
-#ifdef NSEEL_SUPER_MINIMAL_LEXER
-
-  int nseellex(opcodeRec **output, YYLTYPE * yylloc_param, compileContext *scctx)
+int nseellex(opcodeRec **output, YYLTYPE * yylloc_param, compileContext *scctx)
+{
+  int rv=0,toklen=0;
+  const char *rdptr = scctx->rdbuf;
+  const char *endptr = scctx->rdbuf_end;
+  const char *tok = nseel_simple_tokenizer(&rdptr,endptr,&toklen,NULL);
+  *output = 0;
+  if (tok)
   {
-    int rv=0,toklen=0;
-    const char *rdptr = scctx->rdbuf;
-    const char *endptr = scctx->rdbuf_end;
-    const char *tok = nseel_simple_tokenizer(&rdptr,endptr,&toklen,NULL);
-    *output = 0;
-    if (tok)
+    rv = tok[0];
+    if ((rv == '0' || rv == '$') && toklen > 1 && (tok[1] == 'x' || tok[1] == 'X')) // 0xf00 or $xf00
     {
-      rv = tok[0];
-      if ((rv == '0' || rv == '$') && toklen > 1 && (tok[1] == 'x' || tok[1] == 'X')) // 0xf00 or $xf00
+      int x;
+      for (x = 2; x < toklen; x ++)
+        if (!((tok[x] >= '0' && tok[x] <= '9') ||
+              (tok[x] >= 'a' && tok[x] <= 'f') ||
+              (tok[x] >= 'A' && tok[x] <= 'F')))
+        {
+          tok += x;
+          break;
+        }
+
+      *output = x == toklen && toklen > 2 ? nseel_translate(scctx,tok,toklen) : NULL;
+      if (*output) rv=VALUE;
+    }
+#ifndef NSEEL_EEL1_COMPAT_MODE
+    else if (rv == '#' && scctx->onNamedString)
+    {
+      *output = nseel_translate(scctx,tok,toklen);
+      if (*output) rv=STRING_IDENTIFIER;
+    }
+    else if (rv == '\'')
+    {
+      if (toklen > 1 && tok[toklen-1] == '\'')
+      {
+        *output = nseel_translate(scctx, tok, toklen);
+        if (*output) rv = VALUE;
+      }
+      else scctx->gotEndOfInput|=8;
+    }
+    else if (rv == '\"' && scctx->onString)
+    {
+      if (toklen > 1 && tok[toklen-1] == '\"')
+      {
+        *output = (opcodeRec *)nseel_createStringSegmentRec(scctx,tok,toklen);
+        if (*output) rv = STRING_LITERAL;
+      }
+      else scctx->gotEndOfInput|=16;
+    }
+#endif
+    else if (isalpha_safe(rv) || rv == '_')
+    {
+      char buf[NSEEL_MAX_VARIABLE_NAMELEN*2];
+      if (toklen > sizeof(buf) - 1) toklen=sizeof(buf) - 1;
+      memcpy(buf,tok,toklen);
+      buf[toklen]=0;
+      *output = nseel_createCompiledValuePtr(scctx, NULL, buf);
+      if (*output) rv = IDENTIFIER;
+    }
+    else if ((rv >= '0' && rv <= '9') || (rv == '.' && toklen > 1 && tok[1] >= '0' && tok[1] <= '9')) // 123.45 or .45
+    {
+      int x, pcnt = 0;
+      for (x = 0; x < toklen; x ++)
+      {
+        if (tok[x] == '.' ? (++pcnt > 1) : (tok[x] < '0' || tok[x] > '9'))
+        {
+          tok += x;
+          break;
+        }
+      }
+      *output = x == toklen ? nseel_translate(scctx,tok,toklen) : NULL;
+      if (*output) rv=VALUE;
+    }
+    else if (rv == '$' && toklen > 1)
+    {
+      if (tok[1] == '~')
       {
         int x;
         for (x = 2; x < toklen; x ++)
-          if (!((tok[x] >= '0' && tok[x] <= '9') ||
-                (tok[x] >= 'a' && tok[x] <= 'f') ||
-                (tok[x] >= 'A' && tok[x] <= 'F')))
+          if (tok[x] < '0' || tok[x] > '9')
           {
             tok += x;
             break;
           }
 
-        *output = x == toklen && toklen > 2 ? nseel_translate(scctx,tok,toklen) : NULL;
-        if (*output) rv=VALUE;
+        if (x<toklen || toklen == 2) toklen = 0;
       }
-#ifndef NSEEL_EEL1_COMPAT_MODE
-      else if (rv == '#' && scctx->onNamedString)
-      {
-        *output = nseel_translate(scctx,tok,toklen);
-        if (*output) rv=STRING_IDENTIFIER;
-      }
-      else if (rv == '\'')
-      {
-        if (toklen > 1 && tok[toklen-1] == '\'')
-        {
-          *output = nseel_translate(scctx, tok, toklen);
-          if (*output) rv = VALUE;
-        }
-        else scctx->gotEndOfInput|=8;
-      }
-      else if (rv == '\"' && scctx->onString)
-      {
-        if (toklen > 1 && tok[toklen-1] == '\"')
-        {
-          *output = (opcodeRec *)nseel_createStringSegmentRec(scctx,tok,toklen);
-          if (*output) rv = STRING_LITERAL;
-        }
-        else scctx->gotEndOfInput|=16;
-      }
-#endif
-      else if (isalpha_safe(rv) || rv == '_')
-      {
-        char buf[NSEEL_MAX_VARIABLE_NAMELEN*2];
-        if (toklen > sizeof(buf) - 1) toklen=sizeof(buf) - 1;
-        memcpy(buf,tok,toklen);
-        buf[toklen]=0;
-        *output = nseel_createCompiledValuePtr(scctx, NULL, buf);
-        if (*output) rv = IDENTIFIER;
-      }
-      else if ((rv >= '0' && rv <= '9') || (rv == '.' && toklen > 1 && tok[1] >= '0' && tok[1] <= '9')) // 123.45 or .45
-      {
-        int x, pcnt = 0;
-        for (x = 0; x < toklen; x ++)
-        {
-          if (tok[x] == '.' ? (++pcnt > 1) : (tok[x] < '0' || tok[x] > '9'))
-          {
-            tok += x;
-            break;
-          }
-        }
-        *output = x == toklen ? nseel_translate(scctx,tok,toklen) : NULL;
-        if (*output) rv=VALUE;
-      }
-      else if (rv == '$' && toklen > 1)
-      {
-        if (tok[1] == '~')
-        {
-          int x;
-          for (x = 2; x < toklen; x ++)
-            if (tok[x] < '0' || tok[x] > '9')
-            {
-              tok += x;
-              break;
-            }
 
-          if (x<toklen || toklen == 2) toklen = 0;
-        }
-
-        *output = toklen > 1 ? nseel_translate(scctx,tok,toklen) : NULL;
-        if (*output) rv=VALUE;
-      }
-      else if (rv == '<')
-      {
-        const char nc=*rdptr;
-        if (nc == '<')
-        {
-          rdptr++;
-          rv=TOKEN_SHL;
-        }
-        else if (nc == '=')
-        {
-          rdptr++;
-          rv=TOKEN_LTE;
-        }
-      }
-      else if (rv == '>')
-      {
-        const char nc=*rdptr;
-        if (nc == '>')
-        {
-          rdptr++;
-          rv=TOKEN_SHR;
-        }
-        else if (nc == '=')
-        {
-          rdptr++;
-          rv=TOKEN_GTE;
-        }
-      }
-      else if (rv == '&' && *rdptr == '&')
+      *output = toklen > 1 ? nseel_translate(scctx,tok,toklen) : NULL;
+      if (*output) rv=VALUE;
+    }
+    else if (rv == '<')
+    {
+      const char nc=*rdptr;
+      if (nc == '<')
       {
         rdptr++;
-        rv = TOKEN_LOGICAL_AND;
-      }      
-      else if (rv == '|' && *rdptr == '|')
+        rv=TOKEN_SHL;
+      }
+      else if (nc == '=')
       {
         rdptr++;
-        rv = TOKEN_LOGICAL_OR;
-      }
-      else if (*rdptr == '=')
-      {         
-        switch (rv)
-        {
-          case '+': rv=TOKEN_ADD_OP; rdptr++; break;
-          case '-': rv=TOKEN_SUB_OP; rdptr++; break;
-          case '%': rv=TOKEN_MOD_OP; rdptr++; break;
-          case '|': rv=TOKEN_OR_OP;  rdptr++; break;
-          case '&': rv=TOKEN_AND_OP; rdptr++; break;
-          case '~': rv=TOKEN_XOR_OP; rdptr++; break;
-          case '/': rv=TOKEN_DIV_OP; rdptr++; break;
-          case '*': rv=TOKEN_MUL_OP; rdptr++; break;
-          case '^': rv=TOKEN_POW_OP; rdptr++; break;
-          case '!':
-            rdptr++;
-            if (rdptr < endptr && *rdptr == '=')
-            {
-              rdptr++;
-              rv=TOKEN_NE_EXACT;
-            }
-            else
-              rv=TOKEN_NE;
-          break;
-          case '=':
-            rdptr++;
-            if (rdptr < endptr && *rdptr == '=')
-            {
-              rdptr++;
-              rv=TOKEN_EQ_EXACT;
-            }
-            else
-              rv=TOKEN_EQ;
-          break;
-        }
+        rv=TOKEN_LTE;
       }
     }
-
-    scctx->rdbuf = rdptr;
-    yylloc_param->first_column = (int)(tok - scctx->rdbuf_start);
-    return rv;
+    else if (rv == '>')
+    {
+      const char nc=*rdptr;
+      if (nc == '>')
+      {
+        rdptr++;
+        rv=TOKEN_SHR;
+      }
+      else if (nc == '=')
+      {
+        rdptr++;
+        rv=TOKEN_GTE;
+      }
+    }
+    else if (rv == '&' && *rdptr == '&')
+    {
+      rdptr++;
+      rv = TOKEN_LOGICAL_AND;
+    }      
+    else if (rv == '|' && *rdptr == '|')
+    {
+      rdptr++;
+      rv = TOKEN_LOGICAL_OR;
+    }
+    else if (*rdptr == '=')
+    {         
+      switch (rv)
+      {
+        case '+': rv=TOKEN_ADD_OP; rdptr++; break;
+        case '-': rv=TOKEN_SUB_OP; rdptr++; break;
+        case '%': rv=TOKEN_MOD_OP; rdptr++; break;
+        case '|': rv=TOKEN_OR_OP;  rdptr++; break;
+        case '&': rv=TOKEN_AND_OP; rdptr++; break;
+        case '~': rv=TOKEN_XOR_OP; rdptr++; break;
+        case '/': rv=TOKEN_DIV_OP; rdptr++; break;
+        case '*': rv=TOKEN_MUL_OP; rdptr++; break;
+        case '^': rv=TOKEN_POW_OP; rdptr++; break;
+        case '!':
+          rdptr++;
+          if (rdptr < endptr && *rdptr == '=')
+          {
+            rdptr++;
+            rv=TOKEN_NE_EXACT;
+          }
+          else
+            rv=TOKEN_NE;
+        break;
+        case '=':
+          rdptr++;
+          if (rdptr < endptr && *rdptr == '=')
+          {
+            rdptr++;
+            rv=TOKEN_EQ_EXACT;
+          }
+          else
+            rv=TOKEN_EQ;
+        break;
+      }
+    }
   }
 
-
-  void nseelerror(YYLTYPE *pos,compileContext *ctx, const char *str)
-  {
-    ctx->errVar=pos->first_column>0?pos->first_column:(int)(ctx->rdbuf_end - ctx->rdbuf_start);
-  }
-
-
-#else
-
-  int nseel_gets(compileContext *ctx, char *buf, size_t sz)
-  {
-    int n=0;
-    const char *endptr = ctx->rdbuf_end;
-    const char *rdptr = ctx->rdbuf;
-    if (!rdptr) return 0;
-    
-    while (n < sz && rdptr < endptr) buf[n++] = *rdptr++;
-    ctx->rdbuf=rdptr;
-    return n;
-
-  }
+  scctx->rdbuf = rdptr;
+  yylloc_param->first_column = (int)(tok - scctx->rdbuf_start);
+  return rv;
+}
 
 
-  //#define EEL_TRACE_LEX
+void nseelerror(YYLTYPE *pos,compileContext *ctx, const char *str)
+{
+  ctx->errVar=pos->first_column>0?pos->first_column:(int)(ctx->rdbuf_end - ctx->rdbuf_start);
+}
 
-  #ifdef EEL_TRACE_LEX
-  #define nseellex nseellex2
-
-  #endif
-  #include "lex.nseel.c"
-
-  #ifdef EEL_TRACE_LEX
-
-  #undef nseellex
-
-  int nseellex(YYSTYPE * yylval_param, YYLTYPE * yylloc_param , yyscan_t yyscanner)
-  {
-    int a=nseellex2(yylval_param,yylloc_param,yyscanner);
-
-    wdl_log("tok: %c (%d)\n",a,a);
-    return a;
-  }
-  #endif//EEL_TRACE_LEX
-
-
-  void nseelerror(YYLTYPE *pos,compileContext *ctx, const char *str)
-  {
-    ctx->errVar=pos->first_column>0?pos->first_column:(int)(ctx->rdbuf_end - ctx->rdbuf_start);
-  }
-#endif // !NSEEL_SUPER_MINIMAL_LEXER
