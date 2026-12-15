@@ -125,20 +125,18 @@ static void GLUE_STORE_P1_TO_STACK_AT_OFFS(void *b, int offs)
   if (offs >= 32768)
   {
     // add x1, sp, (offs/4096) lsl 12
-    *(unsigned int *)b = 0x914003e1 + ((offs>>12)<<10);
+    *(unsigned int *)b = 0x914003e1 + (((offs>>12)&0xfff)<<10);
 
-    // str x0, [x1, #offs & 4095]
+    // str x0, [x1, remainder]
     offs &= 4095;
-    offs <<= 10-3;
-    offs &= 0x7FFC00;
-    ((unsigned int *)b)[1] = 0xf9000020 + offs;
+    offs >>= 3; // offsets for str are in qwords
+    ((unsigned int *)b)[1] = 0xf9000020 + ((offs&4095) << 10);
   }
   else
   {
     // str x0, [sp, #offs]
-    offs <<= 10-3;
-    offs &= 0x7FFC00;
-    *(unsigned int *)b = 0xf90003e0 + offs;
+    offs >>= 3; // offsets for str are in qwords
+    *(unsigned int *)b = 0xf90003e0 + ((offs&4095) << 10);
   }
 }
 
