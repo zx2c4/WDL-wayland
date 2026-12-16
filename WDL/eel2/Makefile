@@ -23,6 +23,11 @@ OBJS2=
 UNAME_S := $(shell uname -s)
 ARCH := $(shell uname -m)
 
+ifdef FORCE_X86_64
+CFLAGS  += -target x86_64-apple-darwin -DFORCE_X86_64
+ARCH := x86_64
+endif
+
 ifeq ($(ARCH), aarch64)
   ifeq ($(shell $(CC) -dumpmachine | cut -f 1 -d -), arm)
     # helper for armv7l userspace on aarch64 cpu
@@ -86,8 +91,10 @@ ifndef NO_GFX
     CLANG_VER := $(shell clang --version|head -n 1| sed 's/.*version \([0-9][0-9]*\).*/\1/' )
     CLANG_GT_9 := $(shell [ $(CLANG_VER) -gt 9 ] && echo true )
     ifeq ($(CLANG_GT_9),true)
+      ifndef FORCE_X86_64
       CFLAGS += -mmacosx-version-min=10.7
       CXXFLAGS += -stdlib=libc++
+      endif
     else
       CFLAGS += -mmacosx-version-min=10.5
     endif

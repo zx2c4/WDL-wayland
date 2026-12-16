@@ -481,7 +481,12 @@ on_preproc_error:
               "\tprint(f\"0x{i.address:x}:\t{i.bytes.hex()}\t{i.mnemonic}\t{i.op_str}\")\n",mode,mode);
             fclose(fp);
           }
+#ifdef FORCE_X86_64
+          snprintf(buf2,sizeof(buf2), "arch -arch arm64e python3 /tmp/disasm.py < \"%s\"",buf);
+#else
           snprintf(buf2,sizeof(buf2), "python3 /tmp/disasm.py < \"%s\"",buf);
+#endif
+
 #else
   #ifdef __aarch64__
           snprintf(buf2,sizeof(buf2), "objdump -D -b binary -maarch64 \"%s\"",buf);
